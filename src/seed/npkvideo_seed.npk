@@ -1,0 +1,104 @@
+// Phase-0 Executable Seed & NIKOS Formal Soundness Harness for npkvideo (shaglama/npkvideo, Linux-only).
+mod:npkvideo_seed;
+
+pub fixed int64:AV_ACTION_PRESENT_NOW = 0i64;
+pub fixed int64:AV_ACTION_HOLD_EARLY  = 1i64;
+pub fixed int64:AV_ACTION_DROP_LATE   = 2i64;
+
+// 1. Pure-Nitpick Bitstream Quarantine Gate Before Hardware Vulkan Video / V4L2 Submit!
+// Defeats CVE-2026-97575 (V4L2 AV1 tile_cols*tile_rows OOB), CVE-2026-89882 (rkvdec HEVC st_rps_idx underflow),
+// CVE-2026-96611 (u32->i32 box dimension wrap), and out-of-range DPB slot indices!
+pub func:validate_hw_decode_frame_hdr = bool(int64:width_px, int64:height_px, int64:tile_cols, int64:tile_rows, int64:dpb_slot, int64:max_dpb_slots, int64:st_rps_idx, int64:delta_idx_minus1) pure never fails {
+    if ((width_px < 16i64) || (width_px > 8192i64)) { pass false; }
+    if ((height_px < 16i64) || (height_px > 8192i64)) { pass false; }
+    // AV1 allows 64 tile columns and 64 tile rows; the kernel's stateless decoders size their tables for 512 tiles in all (V4L2_AV1_MAX_TILE_COUNT)
+    if ((tile_cols < 1i64) || (tile_cols > 64i64)) { pass false; }
+    if ((tile_rows < 1i64) || (tile_rows > 64i64)) { pass false; }
+    if ((tile_cols * tile_rows) > 512i64) { pass false; }
+    if ((max_dpb_slots < 1i64) || (max_dpb_slots > 16i64)) { pass false; }
+    if ((dpb_slot < 0i64) || (dpb_slot >= max_dpb_slots)) { pass false; }
+    // HEVC short-term RPS prediction index guard (CVE-2026-89882): `ref_rps = st_rps_idx - (delta_idx_minus1 + 1)` must be >= 0!
+    if ((st_rps_idx < 0i64) || (st_rps_idx > 64i64)) { pass false; }
+    if (delta_idx_minus1 < (0i64 - 1i64)) { pass false; }
+    if (delta_idx_minus1 >= st_rps_idx) { pass false; }
+    pass true;
+};
+
+// 2. ATSC IS-191 Asymmetrical Lip-Sync Window. Sound may lead picture by <= 15 ms and lag it by <= 45 ms.
+// `diff = video_pts - audio_clock`: positive = picture shown before its sound (sound lags), negative = picture late (sound leads),
+// so the window is `[-15,000 us, +45,000 us]`, inside ITU-R BT.1359-1 detectability (`[-45 ms, +125 ms]` in the same sign).
+pub func:decide_av_sync_action = int64(int64:video_pts_us, int64:audio_master_us) pure never fails {
+    int64:vp = is (video_pts_us < 0i64) : 0i64 : (is (video_pts_us > 86400000000i64) : 86400000000i64 : video_pts_us);
+    int64:ap = is (audio_master_us < 0i64) : 0i64 : (is (audio_master_us > 86400000000i64) : 86400000000i64 : audio_master_us);
+    int64:diff_us = vp - ap;
+    if (diff_us > 45000i64) { pass 1i64; }
+    if (diff_us < (0i64 - 15000i64)) { pass 2i64; }
+    pass 0i64;
+};
+
+// 3. Zero-Float ITU-R BT.709 Narrow-Range (`Y in 16..235, CbCr in 16..240`) -> `Bgra8Premul` Pixel Converter (`npkrender-fb` failover).
+pub func:bt709_narrow_to_bgra8 = uint32(uint8:y_in, uint8:cb_in, uint8:cr_in) pure never fails {
+    int64:y_raw = (y_in => int64) - 16i64;
+    int64:y_clamped = is (y_raw < 0i64) : 0i64 : y_raw;
+    int64:cb = (cb_in => int64) - 128i64;
+    int64:cr = (cr_in => int64) - 128i64;
+
+    // Q16 scaled coefficients: 65536 * 255 / 219 = 76309; BT.709 Cr->R = 117489, Cb->G = -13975, Cr->G = -34925, Cb->B = 138438
+    int64:y_q16 = (y_clamped * 76309i64) + 32768i64;
+    int64:r_raw = (y_q16 + (cr * 117489i64)) >> 16i64;
+    int64:g_raw = (y_q16 - (cb * 13975i64) - (cr * 34925i64)) >> 16i64;
+    int64:b_raw = (y_q16 + (cb * 138438i64)) >> 16i64;
+
+    uint32:r8 = (is (r_raw < 0i64) : 0i64 : (is (r_raw > 255i64) : 255i64 : r_raw)) =>! uint32;
+    uint32:g8 = (is (g_raw < 0i64) : 0i64 : (is (g_raw > 255i64) : 255i64 : g_raw)) =>! uint32;
+    uint32:b8 = (is (b_raw < 0i64) : 0i64 : (is (b_raw > 255i64) : 255i64 : b_raw)) =>! uint32;
+    pass (b8 | (g8 << 8u32) | (r8 << 16u32) | (255u32 << 24u32));
+};
+
+pub func:nikos_proof_harness = int32() never fails {
+    // 1. Valid 1920x1080 AV1/HEVC frame passes; CVE-2026-97575 (`tile_cols=128`) and CVE-2026-89882 (`delta_idx_minus1=2 >= st_rps_idx=2`) reject!
+    if (!(raw validate_hw_decode_frame_hdr(1920i64, 1080i64, 4i64, 2i64, 3i64, 8i64, 2i64, 0i64))) { pass 1i32; }
+    if (raw validate_hw_decode_frame_hdr(1920i64, 1080i64, 128i64, 2i64, 3i64, 8i64, 2i64, 0i64)) { pass 2i32; }
+    if (raw validate_hw_decode_frame_hdr(1920i64, 1080i64, 64i64, 64i64, 0i64, 8i64, 0i64, 0i64 - 1i64)) { pass 11i32; }
+    if (raw validate_hw_decode_frame_hdr(1920i64, 1080i64, 4i64, 2i64, 3i64, 8i64, 2i64, 2i64)) { pass 3i32; }
+
+    // 2. ATSC IS-191 lip-sync decisions: +5ms and +25ms -> Present (0), +60ms -> Hold (1), -20ms and -60ms -> Drop (2)
+    if ((raw decide_av_sync_action(105000i64, 100000i64)) != 0i64) { pass 4i32; }
+    if ((raw decide_av_sync_action(125000i64, 100000i64)) != 0i64) { pass 9i32; }
+    if ((raw decide_av_sync_action(160000i64, 100000i64)) != 1i64) { pass 5i32; }
+    if ((raw decide_av_sync_action(80000i64, 100000i64)) != 2i64) { pass 10i32; }
+    if ((raw decide_av_sync_action(40000i64, 100000i64)) != 2i64) { pass 6i32; }
+
+    // 3. BT.709 narrow-range reference black `(16, 128, 128) -> 0xFF000000` and white `(235, 128, 128) -> 0xFFFFFFFF`
+    if ((raw bt709_narrow_to_bgra8(16u8, 128u8, 128u8)) != 4278190080u32) { pass 7i32; }
+    if ((raw bt709_narrow_to_bgra8(235u8, 128u8, 128u8)) != 4294967295u32) { pass 8i32; }
+
+    pass 0i32;
+};
+
+func:main = int32(cstring[]:argv) {
+    if (argv.len < 0i64) { exit 2i32; }
+    exit (raw nikos_proof_harness());
+};
+
+// Exit codes: nitpick-libs/PLAYBOOK.md section 3 (DriverLeak = 103 is this stack's own; the PLAYBOOK assigns none).
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};
