@@ -5,7 +5,7 @@ Date: 2026-12-27
 
 - **Upstream Repository**: `https://github.com/shaglama/npkvideo` (skeleton commit `bcd6a8dc1051e47e1c308646ee800480338c0e6e`)
 - **Ecosystem Build Tier**: `Tier 3` (Linux-only)
-- **Scope**: `30` Work Packages | `12` Frozen Interface Ports | `24` Acceptance Gates
+- **Scope**: `35` Work Packages | `12` Frozen Interface Ports | `27` Acceptance Gates
 
 ## Included Blueprints
 - `research/NPKVIDEO-MASTER-BLUEPRINT.md`

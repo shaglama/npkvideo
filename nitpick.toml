@@ -29,12 +29,11 @@ lld-flags     = ["-static"]
 
 # EMPTY ON PURPOSE. The compiler parses this table but resolves nothing from it yet, and its form is `{ path, version }`,
 # never a git URL (BUILD_REFERENCE.md section 1). This package depends on, and must be built after:
-#   npkaudio
-#   npkvulkan
-#   npkrender-fb
-#   npkrender-gui
-#   npkimg
-#   npkcompress
+#   npkaudio       (PORT-AUD-01 types only: AudioTrackInfo, AudioCodecKind; no npkaudio function is called)
+#   npkvulkan      (video opcodes and VkVideoCaps, WP-VK-31; YCbCr sampler, WP-VK-32)
+#   npkrender-gui  (ExternalSurface; npkrender-fb is reached only through it and is not imported here)
+#   npkimg         (QOI, PORT-IMG-05; JPEG, PORT-IMG-09)
+#   npkcompress    (LZ4 block, PORT-CMP-10)
 [dependencies]
 
 # Compile, link, run, exit 0. Add a table for each suite as its directory gets its first test, not before.
