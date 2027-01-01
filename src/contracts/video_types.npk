@@ -1,0 +1,117 @@
+mod:video_types;
+
+// What all of the library has in common. Times are microseconds, and begin with 0 where the film begins. Places are bytes of the file.
+use "../../../npkaudio/src/contracts/audio_types.npk".{AudioCodec};
+
+// What became of something that was to be read. Nothing here fails: a file may hold anything.
+#[derive(Copy)]
+pub enum:VideoStatus = {
+    Ok;
+    End;                        // there is nothing more
+    NotThis;                    // it is something else
+    Damaged;                    // it contradicts itself, or ends too early
+    Unsupported;                // it may be good, but isn't known here
+    TooLarge;                   // more than this library wants to have
+    Encrypted;
+    NeedsSeeking;               // it can only be read in an order that a pipe doesn't have
+    NoDecoder;                  // it is known, but nothing here can make pictures of it
+    ReadError;                  // the kernel says no
+};
+
+#[derive(Copy)]
+pub enum:VideoCodec = { Other; H264; Hevc; Av1; Vp9; QoiStream; Mjpeg; };
+#[derive(Copy)]
+pub enum:TrackKind = { Other; Picture; Sound; };
+#[derive(Copy)]
+pub enum:ContainerKind = { Unknown; Mp4; Matroska; };
+
+// How the numbers of a picture are meant: code points of ITU-T H.273, where 2 is for what nobody has said
+#[derive(Copy)]
+pub struct:ColorInfo = { int64:matrix; int64:primaries; int64:transfer; bool:full_range; };
+pub fixed ColorInfo:NO_COLOR_INFO = ColorInfo{ matrix: 2i64, primaries: 2i64, transfer: 2i64, full_range: false };
+// PQ and HLG
+pub func:is_hdr = bool(ColorInfo:c) pure never fails { pass ((c.transfer == 16i64) || (c.transfer == 18i64)); };
+
+#[derive(Copy)]
+pub struct:MediaTrack = {
+    TrackKind:kind;
+    VideoStatus:status;                         // Ok, or why it can't be read
+    int64:id;                                   // its number in the file
+    VideoCodec:video; AudioCodec:sound; bool:known_sound;
+    int64:private_from; int64:private_bytes;    // what describes the codec, in the `head` of the demuxer: avcC, hvcC, av1C, vpcC; dOps or OpusHead; the metadata of FLAC; an AudioSpecificConfig
+    int64:width; int64:height;                  // of the pictures as the file has them
+    int64:crop_left; int64:crop_top; int64:crop_right; int64:crop_bottom;       // what of them isn't to be seen
+    int64:aspect_x; int64:aspect_y;             // how wide a pixel is for how high it is
+    int64:turn;                                 // by how many degrees it has to be turned clockwise: 0, 90, 180, 270
+    ColorInfo:color;
+    int64:rate; int64:channels; int64:bits;     // of the sound
+    int64:delay_us; int64:preroll_us;           // what nobody should hear at the beginning, and what has to be decoded before a place that one goes to
+    int64:duration_us;                          // 0 when the file doesn't say
+    int64:usual_us;                             // how long a packet lasts, or 0
+    int64:language;                             // three letters, 8 bits for each, or 0
+    bool:is_default;
+};
+pub func:no_track = MediaTrack() pure never fails {
+    pass MediaTrack{ kind: TrackKind.Other, status: VideoStatus.Ok, id: 0i64, video: VideoCodec.Other, sound: AudioCodec.PcmU8, known_sound: false, private_from: 0i64, private_bytes: 0i64, width: 0i64, height: 0i64,
+        crop_left: 0i64, crop_top: 0i64, crop_right: 0i64, crop_bottom: 0i64, aspect_x: 1i64, aspect_y: 1i64, turn: 0i64, color: NO_COLOR_INFO, rate: 0i64, channels: 0i64, bits: 0i64, delay_us: 0i64, preroll_us: 0i64,
+        duration_us: 0i64, usual_us: 0i64, language: 0i64, is_default: false };
+};
+
+// Where a packet is. It has `head_bytes` more in front of it, which every packet of its track has and the file says only once.
+#[derive(Copy)]
+pub struct:MediaPacket = {
+    int64:track;                                // which one of the list
+    int64:from; int64:bytes;
+    int64:head_from; int64:head_bytes;          // in the `head` of the demuxer
+    int64:pts_us; int64:dts_us;
+    int64:duration_us;                          // 0 when nobody knows
+    int64:discard_us;                           // how much of its end nobody should hear
+    bool:key;
+};
+pub fixed MediaPacket:NO_PACKET = MediaPacket{ track: -1i64, from: 0i64, bytes: 0i64, head_from: 0i64, head_bytes: 0i64, pts_us: 0i64, dts_us: 0i64, duration_us: 0i64, discard_us: 0i64, key: false };
+
+// Somewhere in a file that one can begin to read, and about what time it is there
+#[derive(Copy)]
+pub struct:SeekMark = { int64:time_us; int64:place; };
+
+pub fixed int64:LARGEST_SIDE = 8192i64;             // pixels
+pub fixed int64:LARGEST_PACKET = 33554432i64;       // 32 MiB
+pub fixed int64:LARGEST_HEAD = 268435456i64;        // 256 MiB: what describes a film, as `moov` does
+pub fixed int64:MOST_TRACKS = 64i64;
+pub fixed int64:NO_TIME = -4611686018427387904i64;
+
+pub func:least = int64(int64:a, int64:b) pure never fails { pass (is (a < b) : a : b); };
+pub func:most = int64(int64:a, int64:b) pure never fails { pass (is (a > b) : a : b); };
+// In steps, so that NIKOS sees what is left of it after each.
+pub func:between = int64(int64:v, int64:low, int64:high) pure never fails {
+    int64:r = v;
+    if (r < low) { r = low; }
+    if (r > high) { r = high; }
+    pass r;
+};
+// A time of the machine's clock, whatever somebody says
+pub func:machine_time = int64(int64:t) pure never fails { pass raw between(t, 0i64, 4611686018427387904i64); };
+// t / scale seconds as microseconds, to the nearest one, and always in the same direction when it is in the middle. What no film is long enough for stays at 9 * 10^15.
+pub func:in_us = int64(int64:t, int64:scale) pure never fails {
+    if (scale <= 0i64) { pass 0i64; }
+    int64:whole = raw floor_of(t, scale);
+    if (whole > 9000000000i64) { pass 9000000000000000i64; }
+    if (whole < -9000000000i64) { pass -9000000000000000i64; }
+    int64:rest = t - (whole * scale);
+    if (scale > 1000000000000i64) { pass (whole * 1000000i64) + (rest / (scale / 1000000i64)); }
+    pass (whole * 1000000i64) + (((rest * 1000000i64) + (scale >> 1i64)) / scale);
+};
+pub func:floor_of = int64(int64:a, int64:b) pure never fails {
+    if (b <= 0i64) { pass 0i64; }
+    int64:q = a / b;
+    pass (is ((a < 0i64) && (q * b != a)) : q - 1i64 : q);
+};
+// Whether these bytes begin where a number of four bytes may begin: then they can be written as such, several at once
+pub func:lies_even = bool(uint8[]:b) never fails {
+    wild uint8->:p = b.ptr =>! wild uint8->;
+    int64:address = 0i64;
+    discard(mmov((@address) =>! wild uint8->, (@p) =>! wild uint8->, 8i64));
+    pass (address & 3i64) == 0i64;
+};
+// n zeros, for what would make a structure large. Nothing is done when there are as many already
+pub func:make_zeros = NIL(List<int64>->:l, int64:n) never fails { if (l.count == 0i64) { drop list_reserve(l, n); } while (l.count < n) decreases (n - l.count) { drop list_push(l, 0i64); } pass NIL; };

@@ -1,0 +1,75 @@
+mod:soft_frames;
+
+// The two kinds of film that need no graphics hardware: each picture is an image of its own (Motion JPEG), or is what changed on a screen (QOI-Stream).
+use "../contracts/video_types.npk".*;
+use "./qoi_stream.npk".*;
+use "./scale.npk".*;
+use "../../../npkimg/src/codecs/jpeg_exif.npk".{jpeg_head, jpeg_decode};
+use "../../../npkimg/src/session/row_sink.npk".*;
+use "../../../npkimg/src/session/byte_cursor.npk".{trade_buffers};
+use "../../../npkimg/src/color/cicp_ycbcr.npk".*;
+
+pub struct:SoftFrames = {
+    VideoCodec:codec;
+    QoiStream:screen;
+    int64:width; int64:height;                  // of the picture that is there
+    buffer:pixels;                              // of a JPEG image: blue, green, red, 255
+};
+pub func:is_soft = bool(VideoCodec:c) pure never fails { pass ((c == VideoCodec.QoiStream) || (c == VideoCodec.Mjpeg)); };
+pub func:soft_frames = SoftFrames(VideoCodec:codec, int64:width, int64:height) never fails {
+    bool:screen = (codec == VideoCodec.QoiStream);
+    pass SoftFrames{ codec: codec, screen: raw qoi_stream(is (screen) : width : 1i64, is (screen) : height : 1i64), width: 0i64, height: 0i64, pixels: buffer_new(0i64) };
+};
+fixed ImageLimits:PICTURE_LIMITS = ImageLimits{ max_width: LARGEST_SIDE, max_height: LARGEST_SIDE, max_pixels: 67108864i64, max_alloc_bytes: 1073741824i64, max_anim_frames: 1i64, max_ticks: 4294967296i64 };
+// The next picture of the film. After anything but Ok there may be none.
+pub func:soft_read = VideoStatus(SoftFrames->:f, fixed uint8[]:b) never fails {
+    if (f.codec == VideoCodec.QoiStream) {
+        VideoStatus:s = raw qoi_stream_read(@f.screen, b);
+        f.width = is (f.screen.there) : f.screen.width : 0i64;
+        f.height = is (f.screen.there) : f.screen.height : 0i64;
+        pass s;
+    }
+    if (f.codec != VideoCodec.Mjpeg) { pass VideoStatus.NoDecoder; }
+    f.width = 0i64;
+    f.height = 0i64;
+    ImageHead:head = raw jpeg_head(b);
+    if (head.info.status != ImgStatus.Ok) { pass (raw status_of(head.info.status)); }
+    int64:w = head.info.width => int64;
+    int64:h = head.info.height => int64;
+    if ((raw check_dims(w, h, PICTURE_LIMITS)) != ImgStatus.Ok) { pass VideoStatus.TooLarge; }
+    int64:n = (raw line_bytes(w)) * h;
+    if (f.pixels.len != n) { f.pixels = buffer_new(n); }
+    buffer:mine = buffer_new(0i64);
+    drop trade_buffers(@f.pixels, @mine);
+    RowSink:k = raw sink_over(w, h, PixelFormat.Bgra8Premul, 0i64, 1i64, raw color_move(CICP_SRGB), move(mine));
+    Budget:left = raw budget_new(0i64, PICTURE_LIMITS);
+    ImgStatus:s = raw jpeg_decode(b, @k, @left);
+    drop trade_buffers(@f.pixels, @k.out);
+    if (s != ImgStatus.Ok) { pass (raw status_of(s)); }
+    f.width = w;
+    f.height = h;
+    pass VideoStatus.Ok;
+};
+func:status_of = VideoStatus(ImgStatus:s) pure never fails {
+    pick (s) {
+        (ImgStatus.Ok) { pass VideoStatus.Ok; },
+        (ImgStatus.ErrUnsupportedFormat, ImgStatus.ErrUnsupportedJpegPrecision, ImgStatus.ErrUnsupportedJpegArithmeticOrLossless) { pass VideoStatus.Unsupported; },
+        (ImgStatus.ErrInvalidDimensions, ImgStatus.ErrQuotaExceeded, ImgStatus.ErrTickBudgetExceeded) { pass VideoStatus.TooLarge; },
+        (*) { pass VideoStatus.Damaged; }
+    }
+};
+// The picture that is there, as it should be seen: without what the track cuts off, upright, and `size` large, which comes from shown_size
+pub func:soft_show = bool(SoftFrames->:f, MediaTrack->:t, uint8[]:out, ShownSize:size) never fails {
+    if ((f.width < 1i64) || (f.height < 1i64)) { pass false; }
+    Part:p = raw visible_part(t, f.width, f.height);
+    if (f.codec == VideoCodec.QoiStream) { pass (raw scale_bgra(f.screen.pixels[0i64...f.screen.pixels.len], raw line_bytes(f.width), p, t.turn, out, size.width, size.height)); }
+    pass (raw scale_bgra(f.pixels[0i64...f.pixels.len], raw line_bytes(f.width), p, t.turn, out, size.width, size.height));
+};
+// What of a picture is to be seen. A track that would cut off all of it cuts off nothing
+pub func:visible_part = Part(MediaTrack->:t, int64:width, int64:height) never fails {
+    Part:p = Part{ left: raw most(t.crop_left, 0i64), top: raw most(t.crop_top, 0i64), width: 0i64, height: 0i64 };
+    p.width = width - p.left - (raw most(t.crop_right, 0i64));
+    p.height = height - p.top - (raw most(t.crop_bottom, 0i64));
+    if ((p.width < 1i64) || (p.height < 1i64)) { pass Part{ left: 0i64, top: 0i64, width: width, height: height }; }
+    pass p;
+};

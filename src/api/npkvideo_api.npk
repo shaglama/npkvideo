@@ -1,0 +1,21 @@
+mod:npkvideo_api;
+
+// Everything that an application needs. What can go wrong with a film is a VideoStatus. The only errors are those of npktext-bidi, which an application's `failsafe` has to name although nothing here makes them.
+pub use "../contracts/video_types.npk".{VideoStatus, VideoCodec, TrackKind, MediaTrack, ColorInfo, is_hdr};
+// A film in an application
+pub use "../play/film.npk".*;
+pub use "../play/film_worker.npk".{film_worker, time_of_machine, can_hear};
+pub use "../play/clock.npk".{VideoTick, SyncMetrics, SyncState, sync_of};
+// Its sound, with npkaudio
+pub use "../play/film_sound.npk".*;
+// Pictures that somebody else decodes
+pub use "../play/recovery.npk".{DecodeState, DecodeEvent, DecodeAction};
+pub use "../play/hard_frames.npk".{HardShape, hard_shape, hard_references};
+// Subtitles
+pub use "../play/subtitles.npk".*;
+pub use "../../../npktext-bidi/src/contracts/errors.npk".{BidiParaTooLong, BidiNoSlot, BidiStaleHandle, BidiBadRange};
+// Recordings of a screen
+pub use "../pixels/recorder.npk".{Recorder, record_to, record_picture, record_end};
+// Single pictures
+pub use "../pixels/yuv.npk".{YuvForm, YuvPlanes, yuv_to_bgra};
+pub use "../pixels/scale.npk".{Part, ShownSize, shown_size, scale_bgra};

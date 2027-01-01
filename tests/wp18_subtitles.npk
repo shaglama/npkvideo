@@ -1,0 +1,91 @@
+mod:wp18_subtitles;
+
+use "../src/contracts/video_types.npk".*;
+use "../src/play/subtitles.npk".*;
+use "../../npktext-bidi/src/contracts/errors.npk".{BidiParaTooLong, BidiNoSlot, BidiStaleHandle, BidiBadRange};
+use "./batch.npk".*;
+use "./words.npk".*;
+
+func:put_part = NIL(Out->:o, Subtitles->:s, TextPart:p) never fails { drop put32(o, p.bytes); drop put_text(o, s.text[p.from...(p.from + p.bytes)]); pass NIL; };
+// The bytes of a case are a file. n[0]: 0 all that is in it. 1 which texts are seen at n[2], n[2] + n[3], n[2] + 2 * n[3] ..., n[1] times, and when that changes next
+pub func:main = int32(cstring[]:argv) {
+    FileBytes:file = raw load_file(raw arg(argv, 1i64));
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        at = c.to;
+        Subtitles:s = raw subtitles_from(b[c.from...c.to]);
+        Out:o = raw out_make();
+        int64:i = 0i64;
+        if (c.n[0i64] == 1i64) {
+            List<int64>:seen = raw list_init::<int64>(8i64);
+            while (i < c.n[1i64]) decreases (c.n[1i64] - i) {
+                int64:t = c.n[2i64] + (i * c.n[3i64]);
+                drop cues_at(@s, t, @seen);
+                drop put64(@o, raw next_cue_change(@s, t));
+                drop put64(@o, seen.count);
+                int64:k = 0i64;
+                while (k < seen.count) decreases (seen.count - k) { drop put64(@o, seen[k]); k = k + 1i64; }
+                i = i + 1i64;
+            }
+            drop answer(s.status =>! int64, s.cues.count, 0i64, 0i64, o.bytes[0i64...o.n]);
+            continue;
+        }
+        while (i < s.regions.count) decreases (s.regions.count - i) {
+            CueRegion:r = s.regions[i];
+            int64[7]:v = [r.width, r.lines, r.anchor_x, r.anchor_y, r.view_x, r.view_y, is (r.scrolls) : 1i64 : 0i64];
+            int64:k = 0i64;
+            while (k < 7i64) decreases (7i64 - k) { drop put64(@o, v[k]); k = k + 1i64; }
+            drop put_part(@o, @s, r.id);
+            i = i + 1i64;
+        }
+        i = 0i64;
+        while (i < s.cues.count) decreases (s.cues.count - i) {
+            Cue:q = s.cues[i];
+            int64[14]:v = [q.start_us, q.end_us, q.number, is (q.right_to_left) : 1i64 : 0i64, q.growth =>! int64, q.line, is (q.in_percent) : 1i64 : 0i64, q.line_align =>! int64, q.position, q.position_align =>! int64, q.size, q.align =>! int64, q.region, q.spans];
+            int64:k = 0i64;
+            while (k < 14i64) decreases (14i64 - k) { drop put64(@o, v[k]); k = k + 1i64; }
+            drop put_part(@o, @s, q.id);
+            drop put_part(@o, @s, q.said);
+            drop put_part(@o, @s, q.text);
+            k = 0i64;
+            while (k < q.spans) decreases (q.spans - k) {
+                CueSpan:x = s.spans[q.first_span + k];
+                drop put64(@o, x.style);
+                drop put64(@o, x.color);
+                drop put64(@o, x.behind);
+                drop put64(@o, x.at_us);
+                drop put_part(@o, @s, x.text);
+                drop put_part(@o, @s, x.classes);
+                drop put_part(@o, @s, x.voice);
+                drop put_part(@o, @s, x.language);
+                k = k + 1i64;
+            }
+            i = i + 1i64;
+        }
+        drop answer(s.status =>! int64, s.cues.count, s.regions.count, 0i64, o.bytes[0i64...o.n]);
+    }
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (BidiParaTooLong, BidiNoSlot, BidiStaleHandle, BidiBadRange) { exit 98i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

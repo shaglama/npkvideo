@@ -1,0 +1,118 @@
+mod:wp21_live;
+
+use "../src/api/npkvideo_api.npk".*;
+use "../../npkaudio/src/api/npkaudio_api.npk".*;
+use "../../npkaudio/src/contracts/shared.npk".{rest, Shared};
+use "./words.npk".*;
+use "../tools/files.npk".*;
+
+// An application that shows two films at once, each with its sound, for a screen that isn't there. Arguments: which way to the loudspeakers (the number of an AudioBackend), where npkaudio's helper is, how many pictures of a screen with 60 in a second are made, and the names of
+// the films. What happens when is the same for both: see `act`. For each picture of the screen and each film there are twelve numbers: when it was, what of the film is heard (or -1), and what film_show and film_state say.
+func:number_in = int64(cstring:t) never fails {
+    string:s = string_from_bytes(t.ptr, t.len);
+    fixed uint8[]:b = string_bytes(s);
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { v = (10i64 * v) + ((b[i] => int64) - 48i64); i = i + 1i64; }
+    pass v;
+};
+func:open_read = int64(cstring:t) never fails {
+    string:s = string_from_bytes(t.ptr, t.len);
+    fixed uint8[]:b = string_bytes(s);
+    buffer:z = buffer_new(b.len + 1i64);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { z[i] = b[i]; i = i + 1i64; }
+    pass (sys(2i64, z[0i64...z.len].ptr, 524288i64, 0i64) ?| -1i64);
+};
+func:one_if = int64(bool:x) pure never fails { pass is (x) : 1i64 : 0i64; };
+// What somebody does who sees the films
+func:act = NIL(Film->:f, int64:k, int64:now) never fails {
+    if (k == 120i64) { discard(raw film_seek(f, 5000000i64, true)); }
+    if (k == 210i64) { drop film_play(f, false, now); }
+    if (k == 240i64) { drop film_play(f, true, now); }
+    if (k == 300i64) { drop film_choose_sound(f, 2i64); }
+    if (k == 360i64) { discard(raw film_seek(f, 1500000i64, false)); }
+    if (k == 420i64) { drop film_choose_sound(f, -1i64); }
+    if (k == 480i64) { drop film_choose_sound(f, 1i64); }
+    if (k == 540i64) { discard(raw film_seek(f, 9300000i64, true)); }
+    pass NIL;
+};
+func:show = NIL(Film->:f, FilmSound->:q, AudioEngine->:e, int64:k, int64:now, Out->:o) never fails {
+    drop act(f, k, now);
+    VideoTick:t = raw video_tick(now, now, 16667i64);
+    drop film_hear(f, q, e, @t);
+    FilmPicture:p = raw film_show(f, @t);
+    FilmState:s = raw film_state(f, now);
+    fixed uint8[]:x = raw film_pixels(f);
+    int64[12]:r = [now, is (t.heard) : t.heard_us : -1i64, raw one_if(p.there), raw one_if(p.fresh), p.pts_us, s.position_us, (raw one_if(s.playing)) + (2i64 * (raw one_if(s.ended))) + (4i64 * (raw one_if(s.moving))), s.sound, s.status =>! int64, s.left_out, f.metrics.dropped,
+                   is (x.len > 0i64) : (x[0i64] => int64) : -1i64];
+    int64:i = 0i64;
+    while (i < 12i64) decreases (12i64 - i) { drop put64(o, r[i]); i = i + 1i64; }
+    pass NIL;
+};
+async func:main = int32(cstring[]:argv) {
+    if (argv.len < 6i64) { exit 0i32; }
+    EngineConfig:c = raw engine_config(string_from_bytes(argv[2i64].ptr, argv[2i64].len), "npktest");
+    c.backend = raw backend_at(raw number_in(argv[1i64]));
+    // Never a real card of the machine that runs this
+    c.card = 31i64;
+    c.device = 31i64;
+    int64:n = raw number_in(argv[3i64]);
+    AudioEngine:e = raw audio_engine(@c);
+    FilmHouse:house = raw film_house(2i64);
+    Out:o = raw out_make();
+    {
+        drop audio_mixer(raw audio_shared(@e));
+        drop audio_feeder(raw audio_shared(@e));
+        drop audio_control(raw audio_shared(@e));
+        drop film_worker(raw film_house_shared(@house), 0i64);
+        drop film_worker(raw film_house_shared(@house), 1i64);
+        Film:a = raw film_open(@house, USUAL_FILM, raw open_read(argv[4i64]));
+        Film:b = raw film_open(@house, USUAL_FILM, raw open_read(argv[5i64]));
+        FilmSound:x = raw film_sound();
+        FilmSound:y = raw film_sound();
+        int64:began = raw time_of_machine();
+        int64:k = 0i64;
+        while (k < n) decreases (n - k) {
+            int64:due = began + (k * 16667i64);
+            drop rest(1000i64 * (due - (raw time_of_machine())));
+            drop show(@a, @x, @e, k, raw time_of_machine(), @o);
+            drop show(@b, @y, @e, k, raw time_of_machine(), @o);
+            k = k + 1i64;
+        }
+        drop film_silence(@x, @e);
+        drop film_silence(@y, @e);
+        // The first is closed, and the other one is still open when everything ends
+        drop film_close(@a);
+        drop film_house_stop(@house);
+        drop audio_stop(@e);
+    }
+    drop film_house_close(@house);
+    drop audio_close(@e);
+    discard(raw write_full(STDOUT, o.bytes[0i64...o.n]));
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (EBusAddressTooLong, EBusAddress, EBusDisconnected, EBusBadUse, EBusSendQueueFull, EBusTooManyRules, EBusNoBus, EBusTooManyPending) { exit 80i32; },
+        (EShmCreate, EShmSeal, EShmMap, EDriverSpawn, EDriverFault, EDriverProtocol, EDriverDeadline, EBridgePoisoned, ERingFull, EDriverError, BadPath) { exit 81i32; },
+        (BidiParaTooLong, BidiNoSlot, BidiStaleHandle, BidiBadRange) { exit 98i32; },
+        (DeadlineExceeded)  { exit 104i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

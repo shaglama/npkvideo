@@ -1,0 +1,165 @@
+mod:scale;
+
+// A part of a picture in another size, and turned. Sizes up to half are made by averaging all pixels that a new one covers, others by going evenly from one pixel to the next.
+use "../contracts/video_types.npk".*;
+use "../../../npkimg/src/session/byte_cursor.npk".{store_le32, load_le32};
+
+#[derive(Copy)]
+pub struct:Part = { int64:left; int64:top; int64:width; int64:height; };
+
+// For each new pixel the first old one that counts, and where its weights stand; they add up to 8,192
+struct:Taps = { List<int64>:first; List<int64>:from; List<int64>:weight; };
+func:taps_for = Taps(int64:old_size, int64:new_size) never fails {
+    Taps:t = Taps{ first: raw list_init::<int64>(new_size), from: raw list_init::<int64>(new_size + 1i64), weight: raw list_init::<int64>(2i64 * (old_size + new_size)) };
+    int64:i = 0i64;
+    while (i < new_size) decreases (new_size - i) {
+        drop list_push(@t.from, t.weight.count);
+        if (old_size <= 2i64 * new_size) {
+            // The middle of the new pixel, in pixels of the old picture, less the half that the middle of the first one has
+            int64:at = (((2i64 * i) + 1i64) * old_size) - new_size;
+            int64:k = is (at < 0i64) : -1i64 : at / (2i64 * new_size);
+            int64:part = (((at - (k * 2i64 * new_size)) * 8192i64) + new_size) / (2i64 * new_size);
+            if (k < 0i64) { drop list_push(@t.first, 0i64); drop list_push(@t.weight, 8192i64); }
+            else {
+                drop list_push(@t.first, k);
+                if (k + 1i64 < old_size) { drop list_push(@t.weight, 8192i64 - part); drop list_push(@t.weight, part); } else { drop list_push(@t.weight, 8192i64); }
+            }
+        }
+        else {
+            int64:low = i * old_size;                                               // in new_size-ths of a pixel
+            int64:high = low + old_size;
+            int64:k = low / new_size;
+            drop list_push(@t.first, k);
+            int64:done = 0i64;
+            while (k * new_size < high) decreases (high - (k * new_size)) {
+                int64:covered = (raw least((k + 1i64) * new_size, high)) - low;
+                int64:sum = ((covered * 8192i64) + (old_size >> 1i64)) / old_size;
+                drop list_push(@t.weight, sum - done);
+                done = sum;
+                k = k + 1i64;
+            }
+        }
+        i = i + 1i64;
+    }
+    drop list_push(@t.from, t.weight.count);
+    pass move(t);
+};
+// A row of the old picture with as many pixels as the new one has: all blue ones, then the green, then the red, with 8 fractional bits. Three colours are multiplied at once: each has 21 bits of a number, enough for 255 times 8,192
+func:squeeze_row = NIL(fixed uint8[]:row, fixed int64[]:first, fixed int64[]:from, fixed int64[]:weight, int32[]:out) never fails {
+    int64:n = first.len;
+    for (int64:i in 0i64...n) {
+        uint64:sum = 70368777732112u64;                                             // a half of what is shifted out, three times
+        int64:at = first[i] - from[i];
+        for (int64:k in from[i]...from[i + 1i64]) {
+            uint64:p = (raw load_le32(row, 4i64 *% (at +% k))) => uint64;
+            sum = sum +% (((p & 255u64) | ((p & 65280u64) << 13u64) | ((p & 16711680u64) << 26u64)) *% (weight[k] =>! uint64));
+        }
+        out[i] = ((sum >> 5u64) & 65535u64) =>! int32;
+        out[n +% i] = ((sum >> 26u64) & 65535u64) =>! int32;
+        out[(2i64 *% n) +% i] = ((sum >> 47u64) & 65535u64) =>! int32;
+    }
+    pass NIL;
+};
+func:numbers = List<int32>(int64:n) never fails { List<int32>:l = raw list_init::<int32>(n); int64:i = 0i64; while (i < n) decreases (n - i) { drop list_push(@l, 0i32); i = i + 1i64; } pass move(l); };
+
+// Where the first pixel of a row goes when the picture is turned clockwise, and how far the next one is from it
+#[derive(Copy)]
+struct:TurnedRow = { int64:at; int64:step; };
+func:turned_row = TurnedRow(int64:turn, int64:y, int64:w, int64:h) pure never fails {       // w and h are those before the turn
+    pick (turn) {
+        (90i64) { pass TurnedRow{ at: h - 1i64 - y, step: h }; },
+        (180i64) { pass TurnedRow{ at: ((h - y) * w) - 1i64, step: -1i64 }; },
+        (270i64) { pass TurnedRow{ at: ((w - 1i64) * h) + y, step: 0i64 - h }; },
+        (*) { pass TurnedRow{ at: y * w, step: 1i64 }; }
+    }
+};
+// `part` of a picture with `stride` bytes from row to row, turned by 0, 90, 180 or 270 degrees and then width x height large. It is opaque. False when the sizes don't fit.
+pub func:scale_bgra = bool(fixed uint8[]:from, int64:stride, Part:part, int64:turn, uint8[]:out, int64:width, int64:height) never fails {
+    if ((part.left < 0i64) || (part.top < 0i64) || (part.width < 1i64) || (part.height < 1i64) || (part.left > LARGEST_SIDE) || (part.top > LARGEST_SIDE) || (part.width > LARGEST_SIDE) || (part.height > LARGEST_SIDE)) { pass false; }
+    if ((width < 1i64) || (height < 1i64) || (width > LARGEST_SIDE) || (height > LARGEST_SIDE) || (out.len < 4i64 * width * height)) { pass false; }
+    if ((stride < 4i64 * (part.left + part.width)) || (stride > 1073741824i64) || (from.len < ((part.top + part.height - 1i64) * stride) + (4i64 * (part.left + part.width)))) { pass false; }
+    bool:across = (turn == 90i64) || (turn == 270i64);
+    int64:w = is (across) : height : width;
+    int64:h = is (across) : width : height;
+    int64:y = 0i64;
+    if ((w == part.width) && (h == part.height)) {
+        while (y < h) decreases (h - y) {
+            int64:at = ((part.top + y) * stride) + (4i64 * part.left);
+            drop put_row(from[at...(at + (4i64 * w))], raw turned_row(turn, y, w, h), out);
+            y = y + 1i64;
+        }
+        pass true;
+    }
+    Taps:tx = raw taps_for(part.width, w);
+    Taps:ty = raw taps_for(part.height, h);
+    List<int32>:even = raw numbers(3i64 * w);                                       // the last two rows of the old picture that were squeezed
+    List<int32>:odd = raw numbers(3i64 * w);
+    int64[2]:there = [-1i64, -1i64];
+    List<int32>:sums = raw numbers(3i64 * w);
+    while (y < h) decreases (h - y) {
+        bool:begun = false;
+        int64:k = ty.from[y];
+        while (k < ty.from[y + 1i64]) decreases (ty.from[y + 1i64] - k) {
+            int64:row = ty.first[y] + (k - ty.from[y]);
+            if (there[row & 1i64] != row) {
+                int64:at = ((part.top + row) * stride) + (4i64 * part.left);
+                there[row & 1i64] = row;
+                fixed uint8[]:line = from[at...(at + (4i64 * part.width))];
+                if ((row & 1i64) == 0i64) { drop squeeze_row(line, tx.first[0i64...w], tx.from[0i64...(w + 1i64)], tx.weight[0i64...tx.weight.count], even[0i64...(3i64 * w)]); }
+                else { drop squeeze_row(line, tx.first[0i64...w], tx.from[0i64...(w + 1i64)], tx.weight[0i64...tx.weight.count], odd[0i64...(3i64 * w)]); }
+            }
+            int32:by = ty.weight[k] =>! int32;
+            if ((row & 1i64) == 0i64) { drop add_times(sums[0i64...(3i64 * w)], even[0i64...(3i64 * w)], by, begun); } else { drop add_times(sums[0i64...(3i64 * w)], odd[0i64...(3i64 * w)], by, begun); }
+            begun = true;
+            k = k + 1i64;
+        }
+        drop put_sums(sums[0i64...(3i64 * w)], raw turned_row(turn, y, w, h), out);
+        y = y + 1i64;
+    }
+    pass true;
+};
+// The first of the rows that count begins with a half for rounding
+func:add_times = NIL(int32[]:sums, fixed int32[]:row, int32:by, bool:more) never fails {
+    int64:n = sums.len;
+    fixed int32[]:r = row[0i64...n];
+    if (more) { for (int64:i in 0i64...n) { sums[i] = sums[i] +% (r[i] *% by); } } else { for (int64:i in 0i64...n) { sums[i] = 1048576i32 +% (r[i] *% by); } }
+    pass NIL;
+};
+func:put_sums = NIL(fixed int32[]:sums, TurnedRow:t, uint8[]:out) never fails {
+    int64:n = sums.len / 3i64;
+    fixed int32[]:blue = sums[0i64...n];
+    fixed int32[]:green = sums[n...(2i64 * n)];
+    fixed int32[]:red = sums[(2i64 * n)...(3i64 * n)];
+    if (t.step == 1i64) {
+        uint8[]:all = out[(4i64 * t.at)...(4i64 * (t.at + n))];
+        if (raw lies_even(all)) {
+            uint32[]:words = #wild_slice<uint32>(all.ptr =>! wild uint32->, n);
+            for (int64:i in 0i64...n) { words[i] = 4278190080u32 | ((blue[i] >> 21i32) =>! uint32) | (((green[i] >> 21i32) =>! uint32) << 8u32) | (((red[i] >> 21i32) =>! uint32) << 16u32); }
+            pass NIL;
+        }
+    }
+    for (int64:i in 0i64...n) { drop store_le32(out, 4i64 * (t.at + (i * t.step)), 4278190080u32 | ((blue[i] >> 21i32) =>! uint32) | (((green[i] >> 21i32) =>! uint32) << 8u32) | (((red[i] >> 21i32) =>! uint32) << 16u32)); }
+    pass NIL;
+};
+func:put_row = NIL(fixed uint8[]:row, TurnedRow:t, uint8[]:out) never fails {
+    int64:x = 0i64;
+    while (4i64 * x < row.len) decreases (row.len - (4i64 * x)) { drop store_le32(out, 4i64 * (t.at + (x * t.step)), (raw load_le32(row, 4i64 * x)) | 4278190080u32); x = x + 1i64; }
+    pass NIL;
+};
+
+// How large a picture is when all its pixels are square and it stands upright, and at most `most_width` x `most_height`, where 0 is for any size. It never gets larger.
+#[derive(Copy)]
+pub struct:ShownSize = { int64:width; int64:height; };
+pub func:shown_size = ShownSize(int64:width, int64:height, int64:aspect_x, int64:aspect_y, int64:turn, int64:most_width, int64:most_height) pure never fails {
+    int64:w = raw between(width, 1i64, LARGEST_SIDE);
+    int64:h = raw between(height, 1i64, LARGEST_SIDE);
+    int64:ax = raw between(aspect_x, 1i64, 1000000i64);
+    int64:ay = raw between(aspect_y, 1i64, 1000000i64);
+    // Pixels that aren't square make it wider, or higher, and never throw any away
+    if (ax > ay) { w = raw between(((w * ax) + (ay >> 1i64)) / ay, 1i64, LARGEST_SIDE); }
+    if (ay > ax) { h = raw between(((h * ay) + (ax >> 1i64)) / ax, 1i64, LARGEST_SIDE); }
+    if ((turn == 90i64) || (turn == 270i64)) { int64:x = w; w = h; h = x; }
+    if ((most_width > 0i64) && (w > most_width)) { h = raw most(((h * most_width) + (w >> 1i64)) / w, 1i64); w = most_width; }
+    if ((most_height > 0i64) && (h > most_height)) { w = raw most(((w * most_height) + (h >> 1i64)) / h, 1i64); h = most_height; }
+    pass ShownSize{ width: w, height: h };
+};

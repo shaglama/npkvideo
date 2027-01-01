@@ -1,0 +1,498 @@
+mod:film_worker;
+
+// The thread of a film that reads and decodes, so that the application never waits for a disk or a large picture. It keeps a few finished pictures and some seconds of sound ahead, makes what the application's jumps ask for, and leaves out
+// pictures that are over already.
+//
+// A file is read by two readers, one for the pictures and one for the sound, for these may stand far from each other in it. A pipe has only one.
+use "../contracts/video_types.npk".*;
+use "../demux/byte_source.npk".*;
+use "../demux/media_file.npk".*;
+use "../pixels/scale.npk".*;
+use "../pixels/soft_frames.npk".*;
+use "../../../npkaudio/src/contracts/shared.npk".*;
+use "../../../npkaudio/src/contracts/audio_types.npk".{AudioCodec};
+use "../../../npkaudio/src/engine/engine_memory.npk".{Entry, put_entry, words_of};
+use "./film_memory.npk".*;
+
+fixed int64:SOUND_AHEAD = 10000000i64;          // microseconds of sound that are read ahead
+fixed int64:LATE_FOR_OTHERS = 500000i64;        // when what decodes somewhere else is as late as this, pictures are left out up to the next one that stands alone
+fixed int64:MOST_AHEAD = 4096i64;               // packets that are looked at ahead
+fixed int64:SOUND_LEAD = 200000i64;         // so much later another sound begins in a film that goes on meanwhile: until it can be heard
+fixed int64:MOST_HELD = 33554432i64;            // bytes of a pipe that wait
+fixed int64:MOST_JOBS = 8i64;                   // pictures that wait for what decodes them somewhere else
+fixed Duration:END_IN = Duration{ ns: 8000000000i64 };      // longer than it waits for anything
+
+pub struct:FilmWorker = {
+    Shared:s;
+    bool:open; bool:good; bool:pipe;
+    MediaFile:film;                             // for the pictures, and of a pipe also for the sound
+    MediaFile:other; bool:has_other;            // for the sound
+    int64:picture; int64:sound;                 // which tracks, or -1
+    MediaTrack:track; bool:soft;
+    SoftFrames:frames;
+    List<uint8>:bytes;
+    List<MediaPacket>:ahead; int64:gone;        // the packets of pictures that come next, from `gone` on
+    List<uint8>:held; int64:held_from;          // of a pipe: their bytes, and which one is the first
+    bool:all; bool:told;                        // there are no more, and the application knows
+    MediaPacket:noise; bool:has_noise; bool:noise_over;
+    List<uint8>:noise_bytes;
+    int64:jumps; int64:aim; JumpKind:kind;
+    TimePage:page;                              // what the application said last about the time
+    int64:sounds;
+    bool:tell_track; bool:tell_jump; bool:tell_end; int64:sound_from;       // what still has to be told to who plays the sound
+    int64:given; int64:broken; int64:left_out;
+    Shared:area; int64:place; bool:again;       // for what decodes somewhere else
+};
+func:no_film = MediaFile() never fails { pass (raw media_open(raw source_of_bytes(buffer_new(0i64)))); };
+// `s` has to have film_words() words, and F_FILE
+pub func:film_worker_new = FilmWorker(Shared:s) never fails {
+    pass FilmWorker{ s: s, open: false, good: false, pipe: false, film: raw no_film(), other: raw no_film(), has_other: false, picture: -1i64, sound: -1i64, track: raw no_track(), soft: false, frames: raw soft_frames(VideoCodec.Mjpeg, 1i64, 1i64),
+        bytes: raw list_init::<uint8>(65536i64), ahead: raw list_init::<MediaPacket>(64i64), gone: 0i64, held: raw list_init::<uint8>(16i64), held_from: 0i64, all: false, told: false, noise: NO_PACKET, has_noise: false, noise_over: true,
+        noise_bytes: raw list_init::<uint8>(4096i64), jumps: 0i64, aim: 0i64, kind: JumpKind.Exact, page: NO_PAGE, sounds: 0i64, tell_track: false, tell_jump: false, tell_end: false, sound_from: 0i64, given: 0i64, broken: 0i64, left_out: 0i64,
+        area: Shared{ address: 0i64, count: 0i64 }, place: 0i64, again: true };
+};
+// Whether npkaudio can decode it
+pub func:can_hear = bool(MediaTrack->:t) never fails { pass ((t.kind == TrackKind.Sound) && (t.status == VideoStatus.Ok) && t.known_sound && (t.sound != AudioCodec.AacLc) && (t.sound != AudioCodec.Adpcm)); };
+func:can_see = bool(FilmWorker->:w, MediaTrack->:t) never fails { pass ((t.kind == TrackKind.Picture) && (t.status == VideoStatus.Ok) && ((raw is_soft(t.video)) || ((raw get(w.s, F_HARDWARE)) != 0i64))); };
+func:open_reader = MediaFile(FilmWorker->:w) never fails {
+    ByteSource:b = raw source_of_file(raw get(w.s, F_FILE));
+    b.watch = w.s;
+    b.watch_word = F_STOP;
+    pass (raw media_open(move(b)));
+};
+func:open_film = NIL(FilmWorker->:w) never fails {
+    Shared:s = w.s;
+    w.open = true;
+    w.film = raw open_reader(w);
+    w.pipe = !w.film.source.seekable;
+    VideoStatus:q = w.film.status;
+    if (q == VideoStatus.Ok) {
+        int64:n = raw track_count(@w.film);
+        int64:wish = raw get(s, F_SOUND);
+        bool:seen = false;                      // one that the file wants to be used
+        bool:heard = false;
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) {
+            MediaTrack:t = raw track_at(@w.film, i);
+            if (raw can_see(w, @t)) { if ((w.picture < 0i64) || (t.is_default && (!seen))) { w.picture = i; seen = t.is_default; } }
+            else { if ((t.kind == TrackKind.Picture) && (t.status == VideoStatus.Ok)) { t.status = VideoStatus.NoDecoder; } }
+            if (raw can_hear(@t)) { if ((wish == i) || ((wish == -2i64) && ((w.sound < 0i64) || (t.is_default && (!heard))))) { w.sound = i; heard = t.is_default; } }
+            else { if ((t.kind == TrackKind.Sound) && (t.status == VideoStatus.Ok)) { t.status = VideoStatus.NoDecoder; } }
+            drop put_track(s, i, @t);
+            drop want_track(@w.film, i, false);
+            i = i + 1i64;
+        }
+        if ((w.picture < 0i64) && (w.sound < 0i64)) { q = VideoStatus.NoDecoder; }
+        drop set(s, F_TRACKS, n);
+        drop set(s, F_FORM, is (w.film.kind == ContainerKind.Mp4) : 1i64 : 0i64);
+        drop set(s, F_DURATION, raw media_duration(@w.film));
+    }
+    w.good = (q == VideoStatus.Ok);
+    if (w.good) {
+        drop want_track(@w.film, w.picture, true);
+        if (w.sound >= 0i64) { if (w.pipe) { drop want_track(@w.film, w.sound, true); } else { drop open_other(w); } }
+        w.all = ((w.picture < 0i64) && (!w.pipe));
+        w.tell_track = (w.sound >= 0i64);
+        if (w.picture >= 0i64) {
+            w.track = raw track_at(@w.film, w.picture);
+            w.soft = raw is_soft(w.track.video);
+            if (w.soft) { w.frames = raw soft_frames(w.track.video, w.track.width, w.track.height); } else { drop open_area(w); }
+        }
+        drop set(s, F_LANDED_AT, raw beginning(w));
+    }
+    drop set(s, F_PICTURE, w.picture);
+    drop set(s, F_HEARD, w.sound);
+    drop set(s, F_SEEKABLE, is (w.pipe) : 0i64 : 1i64);
+    drop set(s, F_STATUS, 1i64 + (q =>! int64));
+    pass NIL;
+};
+func:open_other = NIL(FilmWorker->:w) never fails {
+    if (!w.has_other) {
+        w.other = raw open_reader(w);
+        w.has_other = true;
+        int64:n = raw track_count(@w.other);
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) { drop want_track(@w.other, i, false); i = i + 1i64; }
+    }
+    drop want_track(@w.other, w.sound, true);
+    w.has_noise = false;
+    w.noise_over = false;
+    pass NIL;
+};
+// Memory for the bytes of pictures, and what describes their codec as the first thing in it
+func:open_area = NIL(FilmWorker->:w) never fails {
+    w.area = raw share(is (w.track.width * w.track.height <= 2228224i64) : 2097152i64 : 8388608i64);
+    drop set(w.s, F_BYTES_AT, w.area.address);
+    drop set(w.s, F_BYTES, w.area.count);
+    drop private_of(@w.film, w.picture, @w.bytes);
+    discard(raw give_bytes(w, PictureJob{ kind: JOB_CODEC, pts_us: 0i64, duration_us: 0i64, key: false, again: false, jump: 0i64, place: 0i64, bytes: 0i64 }));
+    pass NIL;
+};
+// Files begin at 0. What was cut out of something that had been going on for hours may not
+func:beginning = int64(FilmWorker->:w) never fails {
+    int64:first = -1i64;
+    int64:tries = 0i64;
+    while ((w.ahead.count == 0i64) && (!w.all) && (tries < 256i64)) decreases (256i64 - tries) { tries = tries + 1i64; discard(raw fetch(w)); if (w.has_noise && w.pipe) { break; } }
+    if (w.ahead.count > 0i64) { first = w.ahead[0i64].pts_us; }
+    if ((w.sound >= 0i64) && (!w.pipe)) { drop next_noise(w); }
+    if (w.has_noise) { if ((first < 0i64) || (w.noise.pts_us < first)) { first = w.noise.pts_us; } }
+    pass (is (first > 1000000i64) : first : 0i64);
+};
+
+// --- Packets
+// Looks for one more packet, and puts it into `ahead` when it is a picture. False when there is nothing more, or no room
+func:fetch = bool(FilmWorker->:w) never fails {
+    if (w.all) { pass false; }
+    if (w.pipe && w.has_noise) {
+        // Only when pictures are missing it is better to hear nothing for a moment
+        if (raw give_noise(w)) { w.has_noise = false; } else { if (w.ahead.count > w.gone) { pass false; } w.has_noise = false; }
+    }
+    MediaPacket:p = NO_PACKET;
+    VideoStatus:q = raw media_next(@w.film, @p);
+    if (q != VideoStatus.Ok) { drop no_more(w, q); w.tell_end = w.tell_end || (w.pipe && (w.sound >= 0i64)); pass false; }
+    if (w.pipe) {
+        if (p.track == w.sound) {
+            q = raw media_read(@w.film, p, @w.noise_bytes);
+            if (q != VideoStatus.Ok) { drop no_more(w, q); w.tell_end = true; pass false; }
+            w.noise = p;
+            w.has_noise = !(raw give_noise(w));
+            pass true;
+        }
+        q = raw media_read(@w.film, p, @w.bytes);
+        if (q != VideoStatus.Ok) { drop no_more(w, q); w.tell_end = (w.sound >= 0i64); pass false; }
+        p.from = w.held_from + w.held.count;
+        p.head_bytes = 0i64;
+        p.bytes = w.bytes.count;
+        int64:i = 0i64;
+        while (i < p.bytes) decreases (p.bytes - i) { drop list_push(@w.held, w.bytes[i]); i = i + 1i64; }
+    }
+    if (p.pts_us == NO_TIME) { p.pts_us = is (w.ahead.count > w.gone) : w.ahead[w.ahead.count - 1i64].pts_us + w.track.usual_us : 0i64; }
+    drop list_push(@w.ahead, p);
+    pass true;
+};
+func:no_more = NIL(FilmWorker->:w, VideoStatus:q) never fails { w.all = true; if (q != VideoStatus.End) { drop set(w.s, F_TROUBLE, q =>! int64); } pass NIL; };
+// The first packet that waits goes, and its bytes are in w.bytes when they are `wanted`
+func:take_first = VideoStatus(FilmWorker->:w, bool:wanted) never fails {
+    MediaPacket:p = w.ahead[w.gone];
+    VideoStatus:q = VideoStatus.Ok;
+    if (w.pipe) {
+        drop list_clear(@w.bytes);
+        int64:from = p.from - w.held_from;
+        int64:i = 0i64;
+        if (wanted) { drop list_reserve(@w.bytes, p.bytes); while (i < p.bytes) decreases (p.bytes - i) { drop list_push(@w.bytes, w.held[from + i]); i = i + 1i64; } }
+    }
+    else { if (wanted) { q = raw media_read(@w.film, p, @w.bytes); } }
+    drop leave_out(w, 1i64);
+    pass q;
+};
+// The first n packets go, and their bytes
+func:leave_out = NIL(FilmWorker->:w, int64:n) never fails {
+    MediaPacket:last = w.ahead[w.gone + n - 1i64];
+    w.gone = w.gone + n;
+    int64:left = w.ahead.count - w.gone;
+    if ((left == 0i64) || (w.gone >= 1024i64)) {
+        int64:i = 0i64;
+        while (i < left) decreases (left - i) { w.ahead[i] = w.ahead[w.gone + i]; i = i + 1i64; }
+        drop list_truncate(@w.ahead, left);
+        w.gone = 0i64;
+    }
+    if (w.pipe) {
+        int64:over = last.from + last.bytes - w.held_from;
+        int64:rest = w.held.count - over;
+        if ((rest == 0i64) || ((over >= 1048576i64) && (over >= rest))) {
+            int64:i = 0i64;
+            while (i < rest) decreases (rest - i) { w.held[i] = w.held[over + i]; i = i + 1i64; }
+            drop list_truncate(@w.held, rest);
+            w.held_from = w.held_from + over;
+        }
+    }
+    pass NIL;
+};
+
+// --- Sound
+// Puts the packet of sound that is there into the ring. False when it has to wait
+func:give_noise = bool(FilmWorker->:w) never fails {
+    if (w.tell_track || w.tell_jump) { drop tell_sound(w); if (w.tell_track || w.tell_jump) { pass false; } }
+    Ring:r = raw sound_ring(w.s);
+    int64:n = w.noise_bytes.count;
+    if (2i64 * (raw words_of(n)) > r.size) { pass true; }                               // nothing is as long as this
+    int64:rate = is (w.noise.discard_us > 0i64) : (raw track_at(@w.film, w.sound)).rate : 0i64;
+    int64[6]:about = [w.noise.pts_us, ((raw between(w.noise.discard_us, 0i64, 1000000000i64)) * (raw between(rate, 0i64, 1000000i64))) / 1000000i64, w.jumps, 0i64, 0i64, 0i64];
+    pass (raw put_entry(@r, SOUND_PACKET, @about, w.noise_bytes[0i64...n]));
+};
+func:tell_sound = NIL(FilmWorker->:w) never fails {
+    Ring:r = raw sound_ring(w.s);
+    if (w.tell_track) {
+        List<uint8>:b = raw list_init::<uint8>(64i64);
+        drop private_of(@w.film, w.sound, @b);
+        int64[6]:about = [w.sound, w.jumps, w.sound_from, 0i64, 0i64, 0i64];
+        if (!(raw put_entry(@r, SOUND_TRACK, @about, b[0i64...b.count]))) { pass NIL; }
+        w.tell_track = false;
+        w.tell_jump = false;                    // it begins there
+    }
+    uint8[1]:none = [0u8];
+    if (w.tell_jump) {
+        int64[6]:about = [w.jumps, w.sound_from, 0i64, 0i64, 0i64, 0i64];
+        if (!(raw put_entry(@r, SOUND_JUMP, @about, none[0i64...0i64]))) { pass NIL; }
+        w.tell_jump = false;
+    }
+    if (w.tell_end && (!w.has_noise)) {
+        int64[6]:about = [w.jumps, 0i64, 0i64, 0i64, 0i64, 0i64];
+        if (raw put_entry(@r, SOUND_END, @about, none[0i64...0i64])) { w.tell_end = false; }
+    }
+    pass NIL;
+};
+// The next packet of sound from a reader of its own
+func:next_noise = NIL(FilmWorker->:w) never fails {
+    if (w.has_noise || w.noise_over) { pass NIL; }
+    VideoStatus:q = raw media_next(@w.other, @w.noise);
+    if (q == VideoStatus.Ok) { q = raw media_read(@w.other, w.noise, @w.noise_bytes); }
+    w.has_noise = (q == VideoStatus.Ok);
+    if (!w.has_noise) { w.noise_over = true; w.tell_end = true; if (q != VideoStatus.End) { drop set(w.s, F_TROUBLE, q =>! int64); } }
+    pass NIL;
+};
+func:feed_sound = bool(FilmWorker->:w, int64:now_us) never fails {
+    if (w.tell_track || w.tell_jump || w.tell_end) { drop tell_sound(w); }
+    if ((w.sound < 0i64) || w.pipe || w.tell_track || w.tell_jump) { pass false; }
+    TimeNow:t = raw time_now(w.s, @w.page, w.jumps, now_us);
+    int64:until = (is (t.known) : raw most(t.at_us, w.sound_from) : w.sound_from) + SOUND_AHEAD;
+    int64:n = 0i64;
+    while (n < 32i64) decreases (32i64 - n) {
+        drop next_noise(w);
+        if (!w.has_noise) { break; }
+        if (w.noise.pts_us > until) { break; }
+        if (!(raw give_noise(w))) { break; }
+        w.has_noise = false;
+        n = n + 1i64;
+    }
+    if (w.tell_end) { drop tell_sound(w); }
+    pass n > 0i64;
+};
+// Another track, from where the film is now on
+func:choose_sound = bool(FilmWorker->:w, int64:now_us) never fails {
+    int64:n = raw get(w.s, F_SOUNDS);
+    if (n == w.sounds) { pass false; }
+    TimeNow:t = raw time_now(w.s, @w.page, w.jumps, now_us);
+    w.sounds = n;
+    int64:k = raw get(w.s, F_SOUND);
+    MediaTrack:q = raw track_at(@w.film, k);
+    if (!(raw can_hear(@q))) { k = -1i64; }
+    if (k == w.sound) { pass true; }
+    if (w.sound >= 0i64) { drop want_track(@w.film, w.sound, false); if (w.has_other) { drop want_track(@w.other, w.sound, false); } }
+    w.sound = k;
+    drop set(w.s, F_HEARD, k);
+    w.has_noise = false;
+    w.tell_end = false;
+    w.tell_jump = false;
+    w.tell_track = (k >= 0i64);
+    if (k < 0i64) { pass true; }
+    w.sound_from = is (t.known) : (t.at_us + (is (t.playing) : SOUND_LEAD : 0i64)) : raw get(w.s, F_LANDED_AT);
+    if (w.pipe) { drop want_track(@w.film, k, true); pass true; }
+    drop open_other(w);
+    discard(raw media_seek(@w.other, w.sound_from));
+    pass true;
+};
+
+// --- Going somewhere else
+func:jump = bool(FilmWorker->:w) never fails {
+    Shared:s = w.s;
+    int64:n = raw get(s, F_JUMPS);
+    if (n == w.jumps) { pass false; }
+    w.kind = raw jump_kind(raw get(s, F_JUMP_KIND));
+    w.aim = raw most(raw get(s, F_JUMP_TO), 0i64);
+    w.jumps = n;
+    w.again = true;
+    w.told = false;
+    int64:land = w.aim;
+    if (w.picture >= 0i64) {
+        drop list_clear(@w.ahead);
+        w.gone = 0i64;
+        w.all = false;
+        discard(raw media_seek(@w.film, w.aim));
+        discard(raw fetch(w));
+        if ((w.kind == JumpKind.Key) && (w.ahead.count > 0i64)) { land = raw most(w.ahead[0i64].pts_us, 0i64); }
+    }
+    if ((w.kind != JumpKind.Pictures) && (w.sound >= 0i64)) {
+        discard(raw media_seek(@w.other, land));
+        w.has_noise = false;
+        w.noise_over = false;
+        w.tell_end = false;
+        w.tell_jump = true;
+        w.sound_from = land;
+    }
+    drop set(s, F_LANDED_AT, land);
+    drop set(s, F_LANDED, n);
+    pass true;
+};
+
+// --- Pictures
+func:free_slot = int64(Shared:s) never fails {
+    int64:k = 0i64;
+    while (k < SLOTS) decreases (SLOTS - k) { if ((raw get(s, raw slot_word(k, P_FULL))) == 0i64) { pass k; } k = k + 1i64; }
+    pass -1i64;
+};
+// Pictures that are over aren't worth decoding when one that stands alone is due already
+func:skip_late = NIL(FilmWorker->:w, int64:at_us) never fails {
+    if (w.ahead[w.gone].pts_us > (is (w.soft) : at_us : at_us - LATE_FOR_OTHERS)) { pass NIL; }
+    int64:tries = 0i64;
+    while ((w.ahead.count - w.gone < MOST_AHEAD) && (w.ahead[w.ahead.count - 1i64].pts_us <= at_us) && (tries < MOST_AHEAD) && ((!w.pipe) || (raw source_is_ready(@w.film.source)))) decreases (MOST_AHEAD - tries) {
+        tries = tries + 1i64;
+        if (!(raw fetch(w))) { break; }
+    }
+    int64:k = w.ahead.count - 1i64;
+    while (k > w.gone) decreases k { if (w.ahead[k].key && (w.ahead[k].pts_us <= at_us)) { break; } k = k - 1i64; }
+    if (k <= w.gone) { pass NIL; }
+    w.left_out = w.left_out + (k - w.gone);
+    drop set(w.s, F_LEFT_OUT, w.left_out);
+    drop leave_out(w, k - w.gone);
+    w.again = true;
+    pass NIL;
+};
+func:give_picture = bool(FilmWorker->:w, int64:now_us) never fails {
+    Shared:s = w.s;
+    int64:k = 0i64;
+    if (w.picture >= 0i64) {
+        if (w.soft) { k = raw free_slot(s); if (k < 0i64) { pass false; } }
+        else { if ((raw jobs_waiting(s)) >= MOST_JOBS) { pass false; } }
+    }
+    int64:tries = 0i64;
+    bool:did = false;
+    // The next one says how long this one is seen
+    while ((w.ahead.count - w.gone < 2i64) && (!w.all) && (tries < 64i64)) decreases (64i64 - tries) {
+        if (w.pipe) { if (!(raw source_is_ready(@w.film.source))) { break; } }
+        tries = tries + 1i64;
+        if (!(raw fetch(w))) { break; }
+        did = true;
+    }
+    int64:count = w.ahead.count - w.gone;
+    if (count == 0i64) {
+        if (w.all && (!w.told)) { w.told = true; drop set(s, F_OVER, w.jumps + 1i64); pass true; }
+        pass did;
+    }
+    if ((count == 1i64) && (!w.all)) { pass did; }
+    TimeNow:t = raw time_now(s, @w.page, w.jumps, now_us);
+    bool:runs = t.known && t.playing;
+    if (runs) { drop skip_late(w, t.at_us); count = w.ahead.count - w.gone; }
+    MediaPacket:p = w.ahead[w.gone];
+    int64:lasts = is (p.duration_us > 0i64) : p.duration_us : w.track.usual_us;
+    if (!w.soft) { pass (raw give_job(w, p, lasts)); }
+    bool:more = (count > 1i64);
+    int64:over = p.pts_us + lasts;
+    if (more) { if (w.ahead[w.gone + 1i64].pts_us > p.pts_us) { over = w.ahead[w.gone + 1i64].pts_us; } }
+    bool:late = more && runs && (over <= t.at_us);
+    bool:early = more && (w.kind != JumpKind.Key) && (over <= w.aim);
+    // Each picture of Motion JPEG stands alone; of a screen that is recorded the next one may need it
+    VideoStatus:q = raw take_first(w, !((late || early) && (w.track.video == VideoCodec.Mjpeg)));
+    if (late) { w.left_out = w.left_out + 1i64; drop set(s, F_LEFT_OUT, w.left_out); }
+    if ((late || early) && (w.track.video == VideoCodec.Mjpeg)) { pass true; }
+    if (q == VideoStatus.Ok) { q = raw read_soft(@w.frames, @w.bytes); }
+    if (q != VideoStatus.Ok) { w.broken = w.broken + 1i64; drop set(s, F_BROKEN, w.broken); pass true; }
+    if (late || early) { pass true; }
+    drop show_in(w, k, p.pts_us, over - p.pts_us);
+    pass true;
+};
+func:read_soft = VideoStatus(SoftFrames->:f, List<uint8>->:b) never fails { int64:n = b.count; pass (raw soft_read(f, (<-b)[0i64...n])); };
+// The picture that is decoded, as it is to be seen, in slot k
+func:show_in = NIL(FilmWorker->:w, int64:k, int64:pts_us, int64:lasts) never fails {
+    Shared:s = w.s;
+    Part:part = raw visible_part(@w.track, w.frames.width, w.frames.height);
+    ShownSize:size = raw shown_size(part.width, part.height, w.track.aspect_x, w.track.aspect_y, w.track.turn, raw get(s, F_MOST_WIDTH), raw get(s, F_MOST_HEIGHT));
+    int64:bytes = 4i64 * size.width * size.height;
+    Shared:m = Shared{ address: raw get(s, raw slot_word(k, P_AT)), count: raw get(s, raw slot_word(k, P_ROOM)) };
+    if (8i64 * m.count < bytes) {
+        drop unshare(m);
+        m = raw share((bytes + 7i64) >> 3i64);
+        drop set(s, raw slot_word(k, P_AT), m.address);
+        drop set(s, raw slot_word(k, P_ROOM), m.count);
+        if (m.count == 0i64) { pass NIL; }
+    }
+    uint8[]:memory = #wild_slice<uint8>(#wild_ptr<uint8>(m.address), bytes);
+    if (!(raw soft_show(@w.frames, @w.track, memory, size))) { pass NIL; }
+    w.given = w.given + 1i64;
+    drop set(s, raw slot_word(k, P_WIDTH), size.width);
+    drop set(s, raw slot_word(k, P_HEIGHT), size.height);
+    drop set(s, raw slot_word(k, P_PTS), pts_us);
+    drop set(s, raw slot_word(k, P_DURATION), lasts);
+    drop set(s, raw slot_word(k, P_JUMP), w.jumps);
+    drop set(s, raw slot_word(k, P_NUMBER), w.given);
+    drop set(s, raw slot_word(k, P_FULL), 1i64);
+    pass NIL;
+};
+// The bytes in w.bytes, for what decodes them somewhere else. False when there is no room now
+func:give_bytes = bool(FilmWorker->:w, PictureJob:j) never fails {
+    int64:n = w.bytes.count;
+    int64:at = raw room_for(w.s, w.place, n);
+    if (at < 0i64) { pass false; }
+    PictureJob:one = j;
+    one.place = at;
+    one.bytes = n;
+    if (!(raw copy_to(w.area, at % (8i64 * w.area.count), w.bytes[0i64...n]))) { pass false; }
+    if (!(raw put_job(w.s, one))) { pass false; }
+    w.place = at + n;
+    pass true;
+};
+func:give_job = bool(FilmWorker->:w, MediaPacket:p, int64:lasts) never fails {
+    int64:room = raw room_for(w.s, w.place, p.head_bytes + p.bytes);
+    if (room == -1i64) { pass false; }
+    VideoStatus:q = raw take_first(w, room >= 0i64);
+    if ((room < 0i64) || (q != VideoStatus.Ok)) { w.broken = w.broken + 1i64; drop set(w.s, F_BROKEN, w.broken); pass true; }
+    if (raw give_bytes(w, PictureJob{ kind: JOB_PICTURE, pts_us: p.pts_us, duration_us: lasts, key: p.key, again: w.again, jump: w.jumps, place: 0i64, bytes: 0i64 })) { w.again = false; }
+    pass true;
+};
+
+// --- The thread
+#[derive(Copy)]
+pub enum:WorkerStep = { Idle; Busy; Over; };
+// A little of what there is to do. `now_us` is the time of the clock that never goes back
+pub func:film_worker_step = WorkerStep(FilmWorker->:w, int64:now_us) never fails {
+    if ((raw get(w.s, F_STOP)) != 0i64) { pass WorkerStep.Over; }
+    if (!w.open) { drop open_film(w); pass WorkerStep.Busy; }
+    if (!w.good) { pass WorkerStep.Idle; }
+    if (raw jump(w)) { pass WorkerStep.Busy; }
+    bool:did = raw choose_sound(w, now_us);
+    if (raw feed_sound(w, now_us)) { did = true; }
+    if (raw give_picture(w, now_us)) { did = true; }
+    if (w.pipe) {
+        // Sound may stand behind pictures that aren't due for long
+        int64:n = 0i64;
+        while ((n < 16i64) && (!w.all) && (!w.has_noise) && (w.held.count < MOST_HELD) && (w.ahead.count - w.gone < MOST_AHEAD) && (raw source_is_ready(@w.film.source))) decreases (16i64 - n) { if (!(raw fetch(w))) { break; } n = n + 1i64; }
+        if (n > 0i64) { did = true; }
+        if (w.has_noise) { if (raw give_noise(w)) { w.has_noise = false; did = true; } }
+    }
+    pass (is (did) : WorkerStep.Busy : WorkerStep.Idle);
+};
+// The file is closed. What is shared stays
+pub func:film_worker_leave = NIL(FilmWorker->:w) never fails { int64:file = raw get(w.s, F_FILE); if (file >= 0i64) { discard(sys(3i64, file) ?| 0i64); } drop set(w.s, F_FILE, -1i64); pass NIL; };
+// All memory that a film shares, when neither thread looks at it any more
+pub func:film_memory_free = NIL(Shared:s) never fails {
+    int64:k = 0i64;
+    while (k < SLOTS) decreases (SLOTS - k) { drop unshare(Shared{ address: raw get(s, raw slot_word(k, P_AT)), count: raw get(s, raw slot_word(k, P_ROOM)) }); k = k + 1i64; }
+    drop unshare(Shared{ address: raw get(s, F_BYTES_AT), count: raw get(s, F_BYTES) });
+    drop unshare(s);
+    pass NIL;
+};
+pub func:time_of_machine = int64() never fails { pass mono_now() / 1000i64; };
+func:serve = NIL(Shared:house, Shared:s) never fails {
+    FilmWorker:w = raw film_worker_new(s);
+    while ((raw get(house, H_STOP)) == 0i64) unbounded {
+        int64:bell = raw get(s, F_BELL);
+        WorkerStep:q = raw film_worker_step(@w, raw time_of_machine());
+        if (q == WorkerStep.Over) { break; }
+        if (q == WorkerStep.Idle) { drop wait_for_change(s, F_BELL, bell, 100000000i64); }
+    }
+    drop film_worker_leave(@w);
+    pass NIL;
+};
+// Serves the films that come to one place, one after the other
+pub thread async func:film_worker = NIL(Shared:house, int64:place) joins END_IN {
+    while ((raw get(house, H_STOP)) == 0i64) unbounded {
+        int64:bell = raw get(house, raw place_word(place, H_BELL));
+        int64:at = raw get(house, raw place_word(place, H_FILM));
+        if (at == 0i64) { if ((raw get(house, H_STOP)) == 0i64) { drop wait_for_change(house, raw place_word(place, H_BELL), bell, 1000000000i64); } continue; }
+        Shared:s = Shared{ address: at, count: raw film_words() };
+        drop serve(house, s);
+        // Without F_STOP the application may still look at it
+        if ((raw get(s, F_STOP)) != 0i64) { drop film_memory_free(s); drop set(house, raw place_word(place, H_FILM), 0i64); }
+    }
+    pass NIL;
+};

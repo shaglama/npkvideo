@@ -1,0 +1,768 @@
+mod:av1;
+
+// AV1 up to the tiles themselves: everything of AV1's "uncompressed header", what is kept of each of the eight pictures that others may be built on, and where the tiles are. Profile Main.
+// A packet is a temporal unit: pictures that are only decoded, and one that is shown, which may be one that has been there for long.
+use "../contracts/video_types.npk".*;
+use "./header_bits.npk".*;
+
+pub struct:Av1Sequence = {
+    bool:good; int64:profile; bool:still; bool:reduced;
+    bool:timing; int64:tick_units; int64:tick_scale; bool:steady; int64:ticks; bool:model; int64:delay_bits; int64:removal_bits; int64:time_bits;
+    bool:display_delay; int64:points; int64[32]:point; int64:modelled; int64:level; int64:tier;     // of the operating points: which layers each has; a bit for each that says more about buffers
+    int64:width_bits; int64:height_bits; int64:width; int64:height; bool:ids; int64:id_delta_bits; int64:id_bits;
+    bool:big_blocks; bool:filter_intra; bool:intra_edge; bool:interintra; bool:masked; bool:warped; bool:dual_filter; bool:order_hint; bool:jnt_comp; bool:ref_mvs;
+    int64:screen_tools; int64:integer_mv; int64:hint_bits; bool:superres; bool:cdef; bool:restoration; bool:grain;
+    int64:depth; bool:mono; bool:described; ColorInfo:color; int64:sub_x; int64:sub_y; int64:chroma_place; bool:separate_uv;
+};
+func:empty_sequence = Av1Sequence() never fails {
+    pass Av1Sequence{ good: false, profile: 0i64, still: false, reduced: false, timing: false, tick_units: 0i64, tick_scale: 0i64, steady: false, ticks: 0i64, model: false, delay_bits: 0i64, removal_bits: 0i64, time_bits: 0i64, display_delay: false, points: 1i64,
+        point: [], modelled: 0i64, level: 0i64, tier: 0i64, width_bits: 1i64, height_bits: 1i64, width: 0i64, height: 0i64, ids: false, id_delta_bits: 0i64, id_bits: 0i64, big_blocks: false, filter_intra: false, intra_edge: false, interintra: false,
+        masked: false, warped: false, dual_filter: false, order_hint: false, jnt_comp: false, ref_mvs: false, screen_tools: 2i64, integer_mv: 2i64, hint_bits: 0i64, superres: false, cdef: false, restoration: false, grain: false, depth: 8i64, mono: false,
+        described: false, color: NO_COLOR_INFO, sub_x: 1i64, sub_y: 1i64, chroma_place: 0i64, separate_uv: false };
+};
+// Noise that is put on a picture when it is shown: points of curves and factors as they are written
+pub struct:Av1Grain = {
+    bool:apply; int64:seed; bool:update; int64:from; int64:points_y; int64[28]:curve_y; bool:from_luma; int64:points_cb; int64[20]:curve_cb; int64:points_cr; int64[20]:curve_cr; int64:scaling; int64:lag; int64[24]:around_y; int64[25]:around_cb; int64[25]:around_cr;
+    int64:shift; int64:scale_shift; int64[3]:cb; int64[3]:cr; bool:overlap; bool:clip;
+};
+func:no_grain = Av1Grain() never fails {
+    pass Av1Grain{ apply: false, seed: 0i64, update: false, from: 0i64, points_y: 0i64, curve_y: [], from_luma: false, points_cb: 0i64, curve_cb: [], points_cr: 0i64, curve_cr: [], scaling: 0i64, lag: 0i64, around_y: [], around_cb: [], around_cr: [], shift: 0i64,
+        scale_shift: 0i64, cb: [], cr: [], overlap: false, clip: false };
+};
+// Everything about a picture that it, or one that is built on it, needs
+pub struct:Av1Picture = {
+    bool:there; int64:slot;                     // in which slot of the decoder it is
+    int64:type; bool:shown; bool:showable; bool:resilient; bool:intra;
+    bool:no_cdf_update; bool:no_cdf_end; bool:screen_tools; bool:integer_mv; int64:id; bool:own_size; int64:hint; int64:primary; bool:removal; int64:refresh;
+    int64:upscaled; int64:width; int64:height; int64:render_width; int64:render_height; bool:other_render; bool:superres; int64:denom; int64:mi_columns; int64:mi_rows;
+    bool:intrabc; bool:short_refs; int64[7]:ref; int64[7]:expected_id; bool:fine_mv; bool:switchable; int64:filter; bool:motion_modes; bool:ref_mvs; int64[8]:hints; int64:bias;
+    bool:uniform; int64:columns; int64:rows; int64:columns_log2; int64:rows_log2; int64[65]:column; int64[65]:row; int64:context_tile; int64:size_bytes;
+    int64:q; int64:q_y_dc; int64:q_u_dc; int64:q_u_ac; int64:q_v_dc; int64:q_v_ac; bool:diff_uv; bool:matrices; int64:qm_y; int64:qm_u; int64:qm_v;
+    bool:segments; bool:segment_map; bool:segment_temporal; bool:segment_data; int64[8]:feature; int64[64]:value;
+    bool:delta_q; int64:delta_q_res; bool:delta_lf; int64:delta_lf_res; bool:delta_lf_multi; bool:lossless; bool:all_lossless;
+    int64[4]:level; int64:sharpness; bool:lf_deltas; bool:lf_update; int64:ref_updates; int64:mode_updates; int64[8]:ref_delta; int64[2]:mode_delta;
+    int64:damping; int64:cdef_bits; int64[32]:cdef;                                         // for each of 8: y, y again, uv, uv again
+    bool:uses_lr; bool:chroma_lr; int64[3]:lr_type; int64[3]:lr_size;                       // 0 none, 1 wiener, 2 self-guided, 3 each block by itself; 64, 128 or 256
+    int64:tx_mode; bool:compound; bool:skip_mode; int64:skip_a; int64:skip_b; bool:warped; bool:reduced_tx;
+    int64[8]:motion_type; int64[48]:motion;     // of the seven pictures, from place 1 on: 0 none, 1 moved, 2 turned and made larger, 3 any other; 6 numbers for each
+    Av1Grain:grain;
+};
+func:no_av1_picture = Av1Picture() never fails {
+    pass Av1Picture{ there: false, slot: 0i64, type: 0i64, shown: false, showable: false, resilient: false, intra: true, no_cdf_update: false, no_cdf_end: false, screen_tools: false, integer_mv: false, id: 0i64, own_size: false, hint: 0i64, primary: 7i64,
+        removal: false, refresh: 0i64, upscaled: 0i64, width: 0i64, height: 0i64, render_width: 0i64, render_height: 0i64, other_render: false, superres: false, denom: 8i64, mi_columns: 0i64, mi_rows: 0i64, intrabc: false, short_refs: false, ref: [], expected_id: [],
+        fine_mv: false, switchable: false, filter: 0i64, motion_modes: false, ref_mvs: false, hints: [], bias: 0i64, uniform: false, columns: 1i64, rows: 1i64, columns_log2: 0i64, rows_log2: 0i64, column: [], row: [], context_tile: 0i64, size_bytes: 0i64, q: 0i64,
+        q_y_dc: 0i64, q_u_dc: 0i64, q_u_ac: 0i64, q_v_dc: 0i64, q_v_ac: 0i64, diff_uv: false, matrices: false, qm_y: 15i64, qm_u: 15i64, qm_v: 15i64, segments: false, segment_map: false, segment_temporal: false, segment_data: false, feature: [], value: [],
+        delta_q: false, delta_q_res: 0i64, delta_lf: false, delta_lf_res: 0i64, delta_lf_multi: false, lossless: false, all_lossless: false, level: [], sharpness: 0i64, lf_deltas: false, lf_update: false, ref_updates: 0i64, mode_updates: 0i64, ref_delta: [], mode_delta: [],
+        damping: 3i64, cdef_bits: 0i64, cdef: [], uses_lr: false, chroma_lr: false, lr_type: [], lr_size: [], tx_mode: 0i64, compound: false, skip_mode: false, skip_a: 0i64, skip_b: 0i64, warped: false, reduced_tx: false, motion_type: [], motion: [], grain: raw no_grain() };
+};
+
+func:read_sequence = Av1Sequence(HeaderBits->:r) never fails {
+    Av1Sequence:s = raw empty_sequence();
+    s.profile = raw u(r, 3i64);
+    s.still = raw flag(r);
+    s.reduced = raw flag(r);
+    if (s.reduced) { s.level = raw u(r, 5i64); }
+    else {
+        s.timing = raw flag(r);
+        if (s.timing) {
+            s.tick_units = raw u(r, 32i64); s.tick_scale = raw u(r, 32i64); s.steady = raw flag(r);
+            if (s.steady) { s.ticks = 1i64 + (raw ue(r, 4294967294i64)); }
+            s.model = raw flag(r);
+            if (s.model) { s.delay_bits = 1i64 + (raw u(r, 5i64)); discard(raw u(r, 32i64)); s.removal_bits = 1i64 + (raw u(r, 5i64)); s.time_bits = 1i64 + (raw u(r, 5i64)); }
+        }
+        s.display_delay = raw flag(r);
+        s.points = 1i64 + (raw u(r, 5i64));
+        int64:i = 0i64;
+        while (i < s.points) decreases (s.points - i) {
+            s.point[i] = raw u(r, 12i64);
+            int64:level = raw u(r, 5i64);
+            int64:tier = raw u_if(r, level > 7i64, 1i64, 0i64);
+            if (i == 0i64) { s.level = level; s.tier = tier; }
+            if (s.model) { if (raw flag(r)) { s.modelled = s.modelled | (1i64 << i); discard(raw u(r, s.delay_bits)); discard(raw u(r, s.delay_bits)); discard(raw flag(r)); } }
+            if (s.display_delay) { if (raw flag(r)) { discard(raw u(r, 4i64)); } }
+            i = i + 1i64;
+        }
+    }
+    s.width_bits = 1i64 + (raw u(r, 4i64));
+    s.height_bits = 1i64 + (raw u(r, 4i64));
+    s.width = 1i64 + (raw u(r, s.width_bits));
+    s.height = 1i64 + (raw u(r, s.height_bits));
+    if (!s.reduced) { s.ids = raw flag(r); }
+    if (s.ids) { s.id_delta_bits = 2i64 + (raw u(r, 4i64)); s.id_bits = 1i64 + s.id_delta_bits + (raw u(r, 3i64)); if (s.id_bits > 16i64) { r.bad = true; } }
+    s.big_blocks = raw flag(r);
+    s.filter_intra = raw flag(r);
+    s.intra_edge = raw flag(r);
+    if (!s.reduced) {
+        s.interintra = raw flag(r);
+        s.masked = raw flag(r);
+        s.warped = raw flag(r);
+        s.dual_filter = raw flag(r);
+        s.order_hint = raw flag(r);
+        if (s.order_hint) { s.jnt_comp = raw flag(r); s.ref_mvs = raw flag(r); }
+        if (!(raw flag(r))) { s.screen_tools = raw u(r, 1i64); }
+        if (s.screen_tools > 0i64) { if (!(raw flag(r))) { s.integer_mv = raw u(r, 1i64); } }
+        if (s.order_hint) { s.hint_bits = 1i64 + (raw u(r, 3i64)); }
+    }
+    s.superres = raw flag(r);
+    s.cdef = raw flag(r);
+    s.restoration = raw flag(r);
+    // Colours
+    bool:high = raw flag(r);
+    s.depth = is (high) : 10i64 : 8i64;
+    if ((s.profile == 2i64) && high) { if (raw flag(r)) { s.depth = 12i64; } }
+    s.mono = raw flag_if(r, s.profile != 1i64, false);
+    s.described = raw flag(r);
+    if (s.described) { s.color.primaries = raw u(r, 8i64); s.color.transfer = raw u(r, 8i64); s.color.matrix = raw u(r, 8i64); }
+    if (s.mono) { s.color.full_range = raw flag(r); }
+    else if (s.described && (s.color.primaries == 1i64) && (s.color.transfer == 13i64) && (s.color.matrix == 0i64)) { s.color.full_range = true; s.sub_x = 0i64; s.sub_y = 0i64; s.separate_uv = raw flag(r); }
+    else {
+        s.color.full_range = raw flag(r);
+        if (s.profile == 1i64) { s.sub_x = 0i64; s.sub_y = 0i64; }
+        if (s.profile == 2i64) { if (s.depth == 12i64) { s.sub_x = raw u(r, 1i64); s.sub_y = raw u_if(r, s.sub_x == 1i64, 1i64, 0i64); } else { s.sub_y = 0i64; } }
+        if ((s.sub_x == 1i64) && (s.sub_y == 1i64)) { s.chroma_place = raw u(r, 2i64); }
+        s.separate_uv = raw flag(r);
+    }
+    s.grain = raw flag(r);
+    if ((s.width > LARGEST_SIDE) || (s.height > LARGEST_SIDE)) { r.bad = true; }
+    s.good = !r.bad;
+    pass s;
+};
+pub func:av1_status = VideoStatus(Av1Sequence->:s) never fails {
+    if (!s.good) { pass VideoStatus.Damaged; }
+    pass is ((s.profile == 0i64) && (!s.mono)) : VideoStatus.Ok : VideoStatus.Unsupported;
+};
+
+pub struct:Av1 = {
+    HeaderBits:bits;
+    Av1Sequence:sequence; int64:sets;           // `sets` rises when it changes
+    List<Av1Picture>:kept;                      // the eight that others may be built on
+    int64[8]:before;                            // in which slots these were when the decoding of `now` begins, or -1: now.ref counts in this list
+    Av1Picture:now;
+    int64:shows;                                // what this part of the packet was: 0 nothing, 1 a picture to decode, 2 one of the eight is shown, and `now` is that one
+    bool:incomplete;                            // what it is built on isn't there
+    bool:open_header; int64:tiles_done;         // the header has come, but not all tiles
+    int64:layer_t; int64:layer_s;               // of the picture
+    int64:next;                                 // where the rest of the packet begins
+    int64:header_at;                            // where its header begins in what av1_picture has put together
+    List<int64>:tiles;                          // where each tile begins there, and how long it is
+};
+pub func:av1_open = Av1(fixed uint8[]:about) never fails {
+    Av1:h = Av1{ bits: raw header_bits(), sequence: raw empty_sequence(), sets: 0i64, kept: raw list_init::<Av1Picture>(8i64), before: [], now: raw no_av1_picture(), shows: 0i64, incomplete: false, open_header: false, tiles_done: 0i64, layer_t: 0i64, layer_s: 0i64, next: 0i64,
+        header_at: 0i64, tiles: raw list_init::<int64>(8i64) };
+    while (h.kept.count < 8i64) decreases (8i64 - h.kept.count) { drop list_push(@h.kept, raw no_av1_picture()); }
+    // av1C: four bytes, and then the sequence
+    if (about.len > 4i64) { List<uint8>:none = raw list_init::<uint8>(8i64); discard(raw av1_picture(@h, about[4i64...about.len], 0i64, @none)); }
+    pass move(h);
+};
+// After a jump to another place: nothing of before counts
+pub func:av1_again = NIL(Av1->:h) never fails { int64:i = 0i64; while (i < 8i64) decreases (8i64 - i) { h.kept[i].there = false; i = i + 1i64; } h.open_header = false; pass NIL; };
+
+// The next picture of a packet, from `from` on: its header is in `now`, and its data goes to `out`, with places in `tiles` and `header_at`. It is called again with h.next as long as that is less than the packet's length.
+pub func:av1_picture = VideoStatus(Av1->:h, fixed uint8[]:b, int64:from, List<uint8>->:out) never fails {
+    drop list_clear(out);
+    drop list_clear(@h.tiles);
+    h.shows = 0i64;
+    h.open_header = false;
+    h.incomplete = false;
+    int64:at = from;
+    h.next = b.len;
+    while (at < b.len) decreases (b.len - at) {
+        HeaderBits->:r = @h.bits;
+        drop bits_of(r, b[at...b.len]);
+        bool:odd = raw flag(r);
+        int64:type = raw u(r, 4i64);
+        bool:more = raw flag(r);
+        bool:sized = raw flag(r);
+        discard(raw flag(r));
+        int64:layer_t = 0i64;
+        int64:layer_s = 0i64;
+        if (more) { layer_t = raw u(r, 3i64); layer_s = raw u(r, 2i64); discard(raw u(r, 3i64)); }
+        int64:size = is (sized) : raw leb128(r) : b.len - at - (is (more) : 2i64 : 1i64);
+        int64:head = r.at >> 3i64;
+        if (odd || r.bad || (size > b.len - at - head)) { pass VideoStatus.Damaged; }
+        int64:stop = at + head + size;
+        r.stop = raw least(r.stop, 8i64 * (head + size));
+        int64:start = at;
+        at = stop;
+        // Of several layers those that the first operating point has
+        int64:layers = h.sequence.point[0i64];
+        if ((type != 1i64) && (type != 2i64) && (layers != 0i64) && more) { if ((((layers >> layer_t) & 1i64) == 0i64) || (((layers >> (layer_s + 8i64)) & 1i64) == 0i64)) { continue; } }
+        if (type == 1i64) {
+            Av1Sequence:s = raw read_sequence(r);
+            if (!s.good) { pass VideoStatus.Damaged; }
+            bool:same = (s.width == h.sequence.width) && (s.height == h.sequence.height) && (s.depth == h.sequence.depth) && h.sequence.good;
+            h.sequence = s;
+            if (!same) { h.sets = h.sets + 1i64; }
+            continue;
+        }
+        if ((type == 3i64) || (type == 6i64)) {
+            if (h.open_header) { if (type == 6i64) { pass VideoStatus.Damaged; } continue; }
+            VideoStatus:can = raw av1_status(@h.sequence);
+            if (can != VideoStatus.Ok) { pass can; }
+            h.layer_t = layer_t; h.layer_s = layer_s;
+            VideoStatus:q = raw read_picture(h);
+            if (q != VideoStatus.Ok) { pass q; }
+            if (h.shows == 2i64) { h.next = stop; pass VideoStatus.Ok; }
+            h.open_header = true;
+            h.tiles_done = 0i64;
+            h.header_at = (<-out).count + head;
+        }
+        if ((type != 3i64) && (type != 4i64) && (type != 6i64)) { continue; }
+        if ((type == 4i64) && (!h.open_header)) { pass VideoStatus.Damaged; }
+        int64:base = (<-out).count;
+        drop list_reserve(out, base + stop - start);
+        int64:i = start;
+        while (i < stop) decreases (stop - i) { drop list_push(out, b[i]); i = i + 1i64; }
+        if (type == 3i64) { continue; }
+        if (type == 6i64) { r.at = (r.at + 7i64) & (-8i64); }
+        if (!(raw read_tiles(h, b[start...stop], base))) { pass VideoStatus.Damaged; }
+        if (h.tiles_done == h.now.columns * h.now.rows) { drop keep_av1(h); h.shows = 1i64; h.open_header = false; h.next = stop; pass VideoStatus.Ok; }
+    }
+    pass is (h.open_header) : VideoStatus.Damaged : VideoStatus.Ok;
+};
+// Where the tiles of a group are. `b` is the whole unit, and begins at `base` in what is put together
+func:read_tiles = bool(Av1->:h, fixed uint8[]:b, int64:base) never fails {
+    HeaderBits->:r = @h.bits;
+    int64:all = h.now.columns * h.now.rows;
+    int64:k = 0i64;
+    int64:last = all - 1i64;
+    bool:some = raw flag_if(r, all > 1i64, false);
+    if (some) { k = raw u(r, h.now.columns_log2 + h.now.rows_log2); last = raw u(r, h.now.columns_log2 + h.now.rows_log2); }
+    if (r.bad || (k != h.tiles_done) || (last < k) || (last >= all)) { pass false; }
+    int64:at = (r.at + 7i64) >> 3i64;
+    while (k <= last) decreases (last + 1i64 - k) {
+        int64:size = b.len - at;
+        if (k < last) {
+            if (size < h.now.size_bytes) { pass false; }
+            int64:v = 0i64;
+            int64:i = 0i64;
+            while (i < h.now.size_bytes) decreases (h.now.size_bytes - i) { v = v | ((b[at + i] => int64) << (8i64 * i)); i = i + 1i64; }
+            at = at + h.now.size_bytes;
+            if (v + 1i64 > b.len - at) { pass false; }
+            size = v + 1i64;
+        }
+        if (size <= 0i64) { pass false; }
+        drop list_push(@h.tiles, base + at);
+        drop list_push(@h.tiles, size);
+        at = at + size;
+        k = k + 1i64;
+    }
+    h.tiles_done = last + 1i64;
+    pass true;
+};
+// What the next pictures need of this one
+func:keep_av1 = NIL(Av1->:h) never fails {
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { h.before[i] = is (h.kept[i].there) : h.kept[i].slot : -1i64; i = i + 1i64; }
+    i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { if (((h.now.refresh >> i) & 1i64) != 0i64) { h.kept[i] = h.now; h.kept[i].there = !h.incomplete; } i = i + 1i64; }
+    pass NIL;
+};
+
+// --- The header of a picture, in the order of the standard
+func:ahead = int64(Av1->:h, int64:a, int64:b) never fails {            // how far a is behind b, where order counts begin anew after a while
+    if (!h.sequence.order_hint) { pass 0i64; }
+    int64:half = 1i64 << (h.sequence.hint_bits - 1i64);
+    int64:d = a - b;
+    pass (d & (half - 1i64)) - (d & half);
+};
+func:read_picture = VideoStatus(Av1->:h) never fails {
+    HeaderBits->:r = @h.bits;
+    Av1Sequence->:s = @h.sequence;
+    h.now = raw no_av1_picture();
+    Av1Picture->:p = @h.now;
+    if (s.reduced) { p.type = 0i64; p.shown = true; p.resilient = true; }
+    else {
+        if (raw flag(r)) {
+            int64:k = raw u(r, 3i64);
+            if (s.model && (!s.steady)) { discard(raw u(r, s.time_bits)); }
+            if (s.ids) { discard(raw u(r, s.id_bits)); }
+            if (r.bad) { pass VideoStatus.Damaged; }
+            h.shows = 2i64;
+            h.incomplete = !h.kept[k].there;
+            h.now = h.kept[k];
+            h.now.shown = true;
+            // A key picture that is shown later begins everything anew
+            if (h.now.type == 0i64) { h.now.refresh = 255i64; drop keep_av1(h); } else { h.now.refresh = 0i64; }
+            pass VideoStatus.Ok;
+        }
+        p.type = raw u(r, 2i64);
+        p.shown = raw flag(r);
+        if (p.shown && s.model && (!s.steady)) { discard(raw u(r, s.time_bits)); }
+        p.showable = is (p.shown) : p.type != 0i64 : raw flag(r);
+        p.resilient = true;
+        if (!((p.type == 3i64) || ((p.type == 0i64) && p.shown))) { p.resilient = raw flag(r); }
+    }
+    p.intra = ((p.type == 0i64) || (p.type == 2i64));
+    bool:begins = (p.type == 0i64) && p.shown;
+    int64:i = 0i64;
+    if (begins) { while (i < 8i64) decreases (8i64 - i) { h.kept[i].there = false; h.kept[i].hint = 0i64; i = i + 1i64; } }
+    p.no_cdf_update = raw flag(r);
+    p.screen_tools = is (s.screen_tools == 2i64) : raw flag(r) : s.screen_tools == 1i64;
+    if (p.screen_tools) { p.integer_mv = is (s.integer_mv == 2i64) : raw flag(r) : s.integer_mv == 1i64; }
+    if (s.ids) { p.id = raw u(r, s.id_bits); drop forget_ids(h); }
+    p.own_size = (p.type == 3i64);
+    if ((!p.own_size) && (!s.reduced)) { p.own_size = raw flag(r); }
+    p.hint = raw u(r, s.hint_bits);
+    if (!(p.intra || p.resilient)) { p.primary = raw u(r, 3i64); }
+    if (s.model) {
+        p.removal = raw flag(r);
+        if (p.removal) {
+            i = 0i64;
+            while (i < s.points) decreases (s.points - i) {
+                int64:layers = s.point[i];
+                if (((s.modelled >> i) & 1i64) != 0i64) { if ((layers == 0i64) || ((((layers >> h.layer_t) & 1i64) != 0i64) && (((layers >> (h.layer_s + 8i64)) & 1i64) != 0i64))) { discard(raw u(r, s.removal_bits)); } }
+                i = i + 1i64;
+            }
+        }
+    }
+    p.refresh = is ((p.type == 3i64) || begins) : 255i64 : raw u(r, 8i64);
+    if (((!p.intra) || (p.refresh != 255i64)) && p.resilient && s.order_hint) {
+        i = 0i64;
+        while (i < 8i64) decreases (8i64 - i) { int64:hint = raw u(r, s.hint_bits); if (hint != h.kept[i].hint) { h.kept[i].there = false; h.kept[i].hint = hint; } i = i + 1i64; }
+    }
+    if (p.intra) {
+        drop read_size(h);
+        drop read_render(h);
+        if (p.screen_tools && (p.upscaled == p.width)) { p.intrabc = raw flag(r); }
+    }
+    else { drop read_refs(h); }
+    if (r.bad || (p.width < 1i64) || (p.width > LARGEST_SIDE) || (p.height > LARGEST_SIDE)) { pass VideoStatus.Damaged; }
+    p.no_cdf_end = true;
+    if (!(s.reduced || p.no_cdf_update)) { p.no_cdf_end = raw flag(r); }
+    drop from_before(h);
+    drop read_tile_info(h);
+    if (r.bad) { pass VideoStatus.Damaged; }
+    drop read_quantization(h);
+    drop read_segments(h);
+    if (p.q > 0i64) {
+        p.delta_q = raw flag(r);
+        if (p.delta_q) {
+            p.delta_q_res = raw u(r, 2i64);
+            if (!p.intrabc) { p.delta_lf = raw flag(r); if (p.delta_lf) { p.delta_lf_res = raw u(r, 2i64); p.delta_lf_multi = raw flag(r); } }
+        }
+    }
+    p.lossless = ((p.q_y_dc | p.q_u_dc | p.q_u_ac | p.q_v_dc | p.q_v_ac) == 0i64);
+    i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { if ((is (p.segments && ((p.feature[i] & 1i64) != 0i64)) : raw between(p.q + p.value[8i64 * i], 0i64, 255i64) : p.q) != 0i64) { p.lossless = false; } i = i + 1i64; }
+    p.all_lossless = p.lossless && (p.width == p.upscaled);
+    drop read_filters(h);
+    p.tx_mode = is (p.lossless) : 0i64 : raw ones(r, 1i64, 2i64);
+    if (!p.intra) { p.compound = raw flag(r); }
+    if (raw may_skip(h)) { p.skip_mode = raw flag(r); }
+    if (!(p.intra || p.resilient || (!s.warped))) { p.warped = raw flag(r); }
+    p.reduced_tx = raw flag(r);
+    drop read_motion(h);
+    if (s.grain && (p.shown || p.showable)) { drop read_grain(h); }
+    if (r.bad) { pass VideoStatus.Damaged; }
+    // Its slot: one that none of the eight is in
+    int64:taken = 0i64;
+    i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { if (h.kept[i].there) { taken = taken | (1i64 << h.kept[i].slot); } i = i + 1i64; }
+    i = 0i64;
+    while ((i < 8i64) && (((taken >> i) & 1i64) != 0i64)) decreases (8i64 - i) { i = i + 1i64; }
+    p.slot = i;
+    p.there = true;
+    pass VideoStatus.Ok;
+};
+// Numbers of pictures that are too far away can't be meant any more
+func:forget_ids = NIL(Av1->:h) never fails {
+    int64:near = 1i64 << h.sequence.id_delta_bits;
+    int64:id = h.now.id;
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) {
+        int64:o = h.kept[i].id;
+        bool:gone = is (id > near) : (o > id) || (o < id - near) : (o > id) && (o < (1i64 << h.sequence.id_bits) + id - near);
+        if (gone) { h.kept[i].there = false; }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+func:read_superres = NIL(Av1->:h) never fails {
+    HeaderBits->:r = @h.bits;
+    Av1Picture->:p = @h.now;
+    p.superres = raw flag_if(r, h.sequence.superres, false);
+    p.denom = is (p.superres) : 9i64 + (raw u(r, 3i64)) : 8i64;
+    p.width = ((8i64 * p.upscaled) + (p.denom >> 1i64)) / (raw most(p.denom, 1i64));
+    p.mi_columns = 2i64 * ((p.width + 7i64) >> 3i64);
+    p.mi_rows = 2i64 * ((p.height + 7i64) >> 3i64);
+    pass NIL;
+};
+func:read_size = NIL(Av1->:h) never fails {
+    HeaderBits->:r = @h.bits;
+    Av1Picture->:p = @h.now;
+    p.upscaled = h.sequence.width;
+    p.height = h.sequence.height;
+    if (p.own_size) { p.upscaled = 1i64 + (raw u(r, h.sequence.width_bits)); p.height = 1i64 + (raw u(r, h.sequence.height_bits)); }
+    drop read_superres(h);
+    pass NIL;
+};
+func:read_render = NIL(Av1->:h) never fails {
+    HeaderBits->:r = @h.bits;
+    Av1Picture->:p = @h.now;
+    p.render_width = p.upscaled;
+    p.render_height = p.height;
+    p.other_render = raw flag(r);
+    if (p.other_render) { p.render_width = 1i64 + (raw u(r, 16i64)); p.render_height = 1i64 + (raw u(r, 16i64)); }
+    pass NIL;
+};
+// The seven pictures that this one is built on
+func:read_refs = NIL(Av1->:h) never fails {
+    HeaderBits->:r = @h.bits;
+    Av1Sequence->:s = @h.sequence;
+    Av1Picture->:p = @h.now;
+    p.short_refs = raw flag_if(r, s.order_hint, false);
+    if (p.short_refs) { int64:last = raw u(r, 3i64); int64:gold = raw u(r, 3i64); drop guess_refs(h, last, gold); }
+    int64:i = 0i64;
+    while (i < 7i64) decreases (7i64 - i) {
+        if (!p.short_refs) { p.ref[i] = raw u(r, 3i64); }
+        if (s.ids) { int64:d = 1i64 + (raw u(r, s.id_delta_bits)); p.expected_id[i] = (p.id - d) & ((1i64 << s.id_bits) - 1i64); if (h.kept[p.ref[i]].id != p.expected_id[i]) { h.incomplete = true; } }
+        if (!h.kept[p.ref[i]].there) { h.incomplete = true; }
+        i = i + 1i64;
+    }
+    bool:found = false;
+    if (p.own_size && (!p.resilient)) {
+        i = 0i64;
+        while ((i < 7i64) && (!found)) decreases (7i64 - i) {
+            found = raw flag(r);
+            if (found) { int64:k = p.ref[i]; p.upscaled = h.kept[k].upscaled; p.height = h.kept[k].height; p.render_width = h.kept[k].render_width; p.render_height = h.kept[k].render_height; }
+            i = i + 1i64;
+        }
+    }
+    if (found) { drop read_superres(h); } else { drop read_size(h); drop read_render(h); }
+    if (!p.integer_mv) { p.fine_mv = raw flag(r); }
+    p.switchable = raw flag(r);
+    p.filter = is (p.switchable) : 4i64 : raw u(r, 2i64);
+    p.motion_modes = raw flag(r);
+    if (!(p.resilient || (!s.ref_mvs))) { p.ref_mvs = raw flag(r); }
+    i = 0i64;
+    while (i < 7i64) decreases (7i64 - i) {
+        p.hints[i + 1i64] = h.kept[p.ref[i]].hint;
+        if ((raw ahead(h, p.hints[i + 1i64], p.hint)) > 0i64) { p.bias = p.bias | (2i64 << i); }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// Which of the eight are which, when only two of the seven are written (clause 7.8)
+func:guess_refs = NIL(Av1->:h, int64:last, int64:gold) never fails {
+    Av1Picture->:p = @h.now;
+    int64:i = 0i64;
+    while (i < 7i64) decreases (7i64 - i) { p.ref[i] = -1i64; i = i + 1i64; }
+    p.ref[0i64] = last;
+    p.ref[3i64] = gold;
+    int64:used = (1i64 << last) | (1i64 << gold);
+    // The last of those that come later, then the nearest, and the nearest but one
+    int64:k = raw pick_ref(h, used, true, true);
+    if (k >= 0i64) { p.ref[6i64] = k; used = used | (1i64 << k); }
+    k = raw pick_ref(h, used, true, false);
+    if (k >= 0i64) { p.ref[4i64] = k; used = used | (1i64 << k); }
+    k = raw pick_ref(h, used, true, false);
+    if (k >= 0i64) { p.ref[5i64] = k; used = used | (1i64 << k); }
+    // For the others the latest of those before
+    i = 0i64;
+    while (i < 7i64) decreases (7i64 - i) { if (p.ref[i] < 0i64) { k = raw pick_ref(h, used, false, true); if (k >= 0i64) { p.ref[i] = k; used = used | (1i64 << k); } } i = i + 1i64; }
+    // And when there are none left, the earliest of all
+    int64:first = 0i64;
+    i = 1i64;
+    while (i < 8i64) decreases (8i64 - i) { if ((raw ahead(h, h.kept[i].hint, p.hint)) < (raw ahead(h, h.kept[first].hint, p.hint))) { first = i; } i = i + 1i64; }
+    i = 0i64;
+    while (i < 7i64) decreases (7i64 - i) { if (p.ref[i] < 0i64) { p.ref[i] = first; } i = i + 1i64; }
+    pass NIL;
+};
+func:pick_ref = int64(Av1->:h, int64:used, bool:later, bool:latest) never fails {
+    int64:best = -1i64;
+    int64:place = 0i64;
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) {
+        int64:d = raw ahead(h, h.kept[i].hint, h.now.hint);
+        if ((((used >> i) & 1i64) == 0i64) && ((d >= 0i64) == later)) { if ((best < 0i64) || (is (latest) : d >= place : d < place)) { best = i; place = d; } }
+        i = i + 1i64;
+    }
+    pass best;
+};
+// What is as it was in the picture that this one names, or as it is at the beginning
+func:from_before = NIL(Av1->:h) never fails {
+    Av1Picture->:p = @h.now;
+    int64:i = 0i64;
+    while (i < 48i64) decreases (48i64 - i) { p.motion[i] = is ((i % 3i64) == 2i64) : 65536i64 : 0i64; i = i + 1i64; }
+    p.ref_delta = [1i64, 0i64, 0i64, 0i64, -1i64, 0i64, -1i64, -1i64];
+    if (p.primary == 7i64) { pass NIL; }
+    int64:k = p.ref[p.primary];
+    p.ref_delta = h.kept[k].ref_delta;
+    p.mode_delta = h.kept[k].mode_delta;
+    p.feature = h.kept[k].feature;
+    p.value = h.kept[k].value;
+    p.motion = h.kept[k].motion;
+    pass NIL;
+};
+pub func:log2_of = int64(int64:unit_size, int64:target) pure never fails {
+    int64:k = 0i64;
+    while ((k < 32i64) && ((unit_size << k) < target)) decreases (32i64 - k) { k = k + 1i64; }
+    pass k;
+};
+fixed int64:MOST_TILES = 512i64;                // as many as Linux has room for. The levels of AV1 end at 128
+func:read_tile_info = NIL(Av1->:h) never fails {
+    HeaderBits->:r = @h.bits;
+    Av1Picture->:p = @h.now;
+    int64:shift = is (h.sequence.big_blocks) : 5i64 : 4i64;
+    int64:wide = (p.mi_columns + (1i64 << shift) - 1i64) >> shift;
+    int64:high = (p.mi_rows + (1i64 << shift) - 1i64) >> shift;
+    int64:widest = 1024i64 >> shift;
+    int64:area = 589824i64 >> (2i64 * shift);
+    int64:least_columns = raw log2_of(widest, wide);
+    int64:least_tiles = raw most(least_columns, raw log2_of(area, wide * high));
+    p.uniform = raw flag(r);
+    if (p.uniform) {
+        p.columns_log2 = raw ones(r, least_columns, raw log2_of(1i64, raw least(wide, 64i64)));
+        p.columns = raw even_tiles(@p.column, wide, p.columns_log2, shift, p.mi_columns);
+        p.rows_log2 = raw ones(r, raw most(least_tiles - p.columns_log2, 0i64), raw log2_of(1i64, raw least(high, 64i64)));
+        p.rows = raw even_tiles(@p.row, high, p.rows_log2, shift, p.mi_rows);
+    }
+    else {
+        int64:largest = 1i64;
+        int64:at = 0i64;
+        int64:n = 0i64;
+        while ((at < wide) && (n < 64i64) && (!r.bad)) decreases (64i64 - n) {
+            p.column[n] = at << shift;
+            int64:size = 1i64 + (raw ns(r, raw least(wide - at, widest)));
+            largest = raw most(largest, size);
+            at = at + size;
+            n = n + 1i64;
+        }
+        if (at < wide) { r.bad = true; }                        // more than 64
+        p.column[n] = p.mi_columns;
+        p.columns = n;
+        p.columns_log2 = raw log2_of(1i64, n);
+        int64:tallest = raw most(((wide * high) >> (is (least_tiles > 0i64) : least_tiles + 1i64 : 0i64)) / (raw most(largest, 1i64)), 1i64);
+        at = 0i64;
+        n = 0i64;
+        while ((at < high) && (n < 64i64) && (!r.bad)) decreases (64i64 - n) { p.row[n] = at << shift; at = at + 1i64 + (raw ns(r, raw least(high - at, tallest))); n = n + 1i64; }
+        if (at < high) { r.bad = true; }
+        p.row[n] = p.mi_rows;
+        p.rows = n;
+        p.rows_log2 = raw log2_of(1i64, n);
+    }
+    if (p.columns_log2 + p.rows_log2 > 0i64) { p.context_tile = raw u(r, p.columns_log2 + p.rows_log2); p.size_bytes = 1i64 + (raw u(r, 2i64)); }
+    if ((p.columns < 1i64) || (p.rows < 1i64) || (p.context_tile >= p.columns * p.rows) || (p.columns * p.rows > MOST_TILES)) { r.bad = true; }
+    pass NIL;
+};
+pub func:even_tiles = int64(int64[65]->:starts, int64:blocks, int64:log2, int64:shift, int64:stop) never fails {
+    int64:size = (blocks + (1i64 << log2) - 1i64) >> log2;
+    int64:n = 0i64;
+    while ((n < 64i64) && (n * size < blocks)) decreases (64i64 - n) { (<-starts)[n] = (n * size) << shift; n = n + 1i64; }
+    (<-starts)[n] = stop;
+    pass n;
+};
+func:read_delta = int64(HeaderBits->:r) never fails { pass is (raw flag(r)) : raw su(r, 7i64) : 0i64; };
+func:read_quantization = NIL(Av1->:h) never fails {
+    HeaderBits->:r = @h.bits;
+    Av1Picture->:p = @h.now;
+    p.q = raw u(r, 8i64);
+    p.q_y_dc = raw read_delta(r);
+    p.diff_uv = raw flag_if(r, h.sequence.separate_uv, false);
+    p.q_u_dc = raw read_delta(r);
+    p.q_u_ac = raw read_delta(r);
+    p.q_v_dc = p.q_u_dc;
+    p.q_v_ac = p.q_u_ac;
+    if (p.diff_uv) { p.q_v_dc = raw read_delta(r); p.q_v_ac = raw read_delta(r); }
+    p.matrices = raw flag(r);
+    if (p.matrices) { p.qm_y = raw u(r, 4i64); p.qm_u = raw u(r, 4i64); p.qm_v = raw u_if(r, h.sequence.separate_uv, 4i64, p.qm_u); }
+    pass NIL;
+};
+func:read_segments = NIL(Av1->:h) never fails {
+    HeaderBits->:r = @h.bits;
+    Av1Picture->:p = @h.now;
+    p.segments = raw flag(r);
+    int64:i = 0i64;
+    if (!p.segments) {
+        while (i < 64i64) decreases (64i64 - i) { p.value[i] = 0i64; if (i < 8i64) { p.feature[i] = 0i64; } i = i + 1i64; }
+        pass NIL;
+    }
+    p.segment_map = true;
+    p.segment_data = true;
+    if (p.primary != 7i64) { p.segment_map = raw flag(r); if (p.segment_map) { p.segment_temporal = raw flag(r); } p.segment_data = raw flag(r); }
+    if (!p.segment_data) { pass NIL; }
+    while (i < 64i64) decreases (64i64 - i) {
+        int64:j = i & 7i64;
+        int64:k = i >> 3i64;
+        if (j == 0i64) { p.feature[k] = 0i64; }
+        p.value[i] = 0i64;
+        if (raw flag(r)) {
+            p.feature[k] = p.feature[k] | (1i64 << j);
+            if (j == 0i64) { p.value[i] = raw between(raw su(r, 9i64), -255i64, 255i64); }
+            if ((j >= 1i64) && (j <= 4i64)) { p.value[i] = raw between(raw su(r, 7i64), -63i64, 63i64); }
+            if (j == 5i64) { p.value[i] = raw u(r, 3i64); }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// The filters between blocks, the one along edges, and the one that restores
+func:read_filters = NIL(Av1->:h) never fails {
+    HeaderBits->:r = @h.bits;
+    Av1Sequence->:s = @h.sequence;
+    Av1Picture->:p = @h.now;
+    int64:i = 0i64;
+    if (p.lossless || p.intrabc) { p.ref_delta = [1i64, 0i64, 0i64, 0i64, -1i64, 0i64, -1i64, -1i64]; p.mode_delta = [0i64, 0i64]; p.lf_deltas = true; }
+    else {
+        p.level[0i64] = raw u(r, 6i64);
+        p.level[1i64] = raw u(r, 6i64);
+        if ((p.level[0i64] | p.level[1i64]) != 0i64) { p.level[2i64] = raw u(r, 6i64); p.level[3i64] = raw u(r, 6i64); }
+        p.sharpness = raw u(r, 3i64);
+        p.lf_deltas = raw flag(r);
+        if (p.lf_deltas) {
+            p.lf_update = raw flag(r);
+            if (p.lf_update) {
+                while (i < 8i64) decreases (8i64 - i) { if (raw flag(r)) { p.ref_updates = p.ref_updates | (1i64 << i); p.ref_delta[i] = raw su(r, 7i64); } i = i + 1i64; }
+                i = 0i64;
+                while (i < 2i64) decreases (2i64 - i) { if (raw flag(r)) { p.mode_updates = p.mode_updates | (1i64 << i); p.mode_delta[i] = raw su(r, 7i64); } i = i + 1i64; }
+            }
+        }
+    }
+    if (!(p.lossless || p.intrabc || (!s.cdef))) {
+        p.damping = 3i64 + (raw u(r, 2i64));
+        p.cdef_bits = raw u(r, 2i64);
+        i = 0i64;
+        while (i < (4i64 << p.cdef_bits)) decreases (32i64 - i) { p.cdef[i] = raw u(r, 4i64); p.cdef[i + 1i64] = raw u(r, 2i64); i = i + 2i64; }
+    }
+    if (!(p.all_lossless || p.intrabc || (!s.restoration))) {
+        i = 0i64;
+        while (i < 3i64) decreases (3i64 - i) {
+            int64:t = raw u(r, 2i64);
+            p.lr_type[i] = is (t == 0i64) : 0i64 : (is (t == 1i64) : 3i64 : t - 1i64);
+            if (t != 0i64) { p.uses_lr = true; if (i > 0i64) { p.chroma_lr = true; } }
+            i = i + 1i64;
+        }
+        if (p.uses_lr) {
+            p.lr_size[0i64] = 64i64 << (raw ones(r, is (s.big_blocks) : 1i64 : 0i64, 2i64));
+            int64:less = raw u_if(r, p.chroma_lr, 1i64, 0i64);
+            p.lr_size[1i64] = p.lr_size[0i64] >> less;
+            p.lr_size[2i64] = p.lr_size[1i64];
+        }
+    }
+    pass NIL;
+};
+// Whether blocks can be left out altogether, by taking the mean of the two nearest pictures
+func:may_skip = bool(Av1->:h) never fails {
+    Av1Picture->:p = @h.now;
+    if (p.intra || (!p.compound) || (!h.sequence.order_hint)) { pass false; }
+    int64:before = -1i64;
+    int64:after = -1i64;
+    int64:second = -1i64;
+    int64:i = 0i64;
+    while (i < 7i64) decreases (7i64 - i) {
+        int64:d = raw ahead(h, p.hints[i + 1i64], p.hint);
+        if (d < 0i64) { if ((before < 0i64) || ((raw ahead(h, p.hints[i + 1i64], p.hints[before + 1i64])) > 0i64)) { before = i; } }
+        if (d > 0i64) { if ((after < 0i64) || ((raw ahead(h, p.hints[i + 1i64], p.hints[after + 1i64])) < 0i64)) { after = i; } }
+        i = i + 1i64;
+    }
+    if (before < 0i64) { pass false; }
+    if (after < 0i64) {
+        i = 0i64;
+        while (i < 7i64) decreases (7i64 - i) {
+            if ((raw ahead(h, p.hints[i + 1i64], p.hints[before + 1i64])) < 0i64) { if ((second < 0i64) || ((raw ahead(h, p.hints[i + 1i64], p.hints[second + 1i64])) > 0i64)) { second = i; } }
+            i = i + 1i64;
+        }
+        if (second < 0i64) { pass false; }
+        after = second;
+    }
+    p.skip_a = 1i64 + (raw least(before, after));
+    p.skip_b = 1i64 + (raw most(before, after));
+    pass true;
+};
+// How whole pictures have moved, each number as the difference to the one before
+func:read_motion = NIL(Av1->:h) never fails {
+    HeaderBits->:r = @h.bits;
+    Av1Picture->:p = @h.now;
+    if (p.intra) { int64:k = 0i64; while (k < 48i64) decreases (48i64 - k) { p.motion[k] = is ((k % 3i64) == 2i64) : 65536i64 : 0i64; k = k + 1i64; } pass NIL; }
+    int64:i = 1i64;
+    while (i < 8i64) decreases (8i64 - i) {
+        int64:type = 0i64;
+        if (raw flag(r)) { type = is (raw flag(r)) : 2i64 : (is (raw flag(r)) : 1i64 : 3i64); }
+        p.motion_type[i] = type;
+        int64[6]:was = [];
+        int64:k = 0i64;
+        while (k < 6i64) decreases (6i64 - k) { was[k] = p.motion[(6i64 * i) + k]; p.motion[(6i64 * i) + k] = is ((k % 3i64) == 2i64) : 65536i64 : 0i64; k = k + 1i64; }
+        if (type >= 2i64) {
+            p.motion[(6i64 * i) + 2i64] = raw read_motion_number(r, type, 2i64, was[2i64], p.fine_mv);
+            p.motion[(6i64 * i) + 3i64] = raw read_motion_number(r, type, 3i64, was[3i64], p.fine_mv);
+            if (type == 3i64) { p.motion[(6i64 * i) + 4i64] = raw read_motion_number(r, type, 4i64, was[4i64], p.fine_mv); p.motion[(6i64 * i) + 5i64] = raw read_motion_number(r, type, 5i64, was[5i64], p.fine_mv); }
+            else { p.motion[(6i64 * i) + 4i64] = -(p.motion[(6i64 * i) + 3i64]); p.motion[(6i64 * i) + 5i64] = p.motion[(6i64 * i) + 2i64]; }
+        }
+        if (type >= 1i64) {
+            p.motion[6i64 * i] = raw read_motion_number(r, type, 0i64, was[0i64], p.fine_mv);
+            p.motion[(6i64 * i) + 1i64] = raw read_motion_number(r, type, 1i64, was[1i64], p.fine_mv);
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+func:read_motion_number = int64(HeaderBits->:r, int64:type, int64:k, int64:was, bool:fine) never fails {
+    int64:coarse = is (fine) : 0i64 : 1i64;
+    int64:bits = is (k >= 2i64) : 12i64 : (is (type == 1i64) : 9i64 - coarse : 12i64);
+    int64:places = is (k >= 2i64) : 15i64 : (is (type == 1i64) : 3i64 - coarse : 6i64);
+    int64:shift = 16i64 - places;
+    bool:one = ((k % 3i64) == 2i64);
+    int64:top = 1i64 << bits;
+    int64:near = (was >> shift) - (is (one) : 1i64 << places : 0i64) + top;
+    int64:count = (2i64 * top) + 1i64;
+    near = raw between(near, 0i64, count - 1i64);
+    int64:v = raw subexp(r, count);
+    v = is (2i64 * near <= count) : raw around(near, v) : count - 1i64 - (raw around(count - 1i64 - near, v));
+    pass ((v - top) << shift) + (is (one) : 65536i64 : 0i64);
+};
+func:around = int64(int64:near, int64:v) pure never fails { pass is (v > 2i64 * near) : v : (is ((v & 1i64) != 0i64) : near - ((v + 1i64) >> 1i64) : near + (v >> 1i64)); };
+func:read_grain = NIL(Av1->:h) never fails {
+    HeaderBits->:r = @h.bits;
+    Av1Picture->:p = @h.now;
+    if (!(raw flag(r))) { pass NIL; }
+    int64:seed = raw u(r, 16i64);
+    bool:update = is (p.type == 1i64) : raw flag(r) : true;
+    if (!update) {
+        int64:k = raw u(r, 3i64);
+        p.grain = h.kept[k].grain;
+        p.grain.seed = seed;
+        p.grain.update = false;
+        p.grain.from = k;
+        p.grain.apply = true;
+        bool:named = false;
+        int64:j = 0i64;
+        while (j < 7i64) decreases (7i64 - j) { named = named || (p.ref[j] == k); j = j + 1i64; }
+        if (!named) { r.bad = true; }
+        pass NIL;
+    }
+    Av1Grain:g = raw no_grain();
+    g.apply = true; g.seed = seed; g.update = true;
+    int64:i = 0i64;
+    g.points_y = raw u(r, 4i64);
+    if (g.points_y > 14i64) { r.bad = true; pass NIL; }
+    while (i < 2i64 * g.points_y) decreases (28i64 - i) { g.curve_y[i] = raw u(r, 8i64); i = i + 1i64; }
+    g.from_luma = raw flag(r);
+    if (!(g.from_luma || (g.points_y == 0i64))) {
+        g.points_cb = raw u(r, 4i64);
+        if (g.points_cb > 10i64) { r.bad = true; pass NIL; }
+        i = 0i64;
+        while (i < 2i64 * g.points_cb) decreases (20i64 - i) { g.curve_cb[i] = raw u(r, 8i64); i = i + 1i64; }
+        g.points_cr = raw u(r, 4i64);
+        if (g.points_cr > 10i64) { r.bad = true; pass NIL; }
+        i = 0i64;
+        while (i < 2i64 * g.points_cr) decreases (20i64 - i) { g.curve_cr[i] = raw u(r, 8i64); i = i + 1i64; }
+    }
+    g.scaling = 8i64 + (raw u(r, 2i64));
+    g.lag = raw u(r, 2i64);
+    int64:n = 2i64 * g.lag * (g.lag + 1i64);
+    i = 0i64;
+    if (g.points_y > 0i64) { while (i < n) decreases (n - i) { g.around_y[i] = raw u(r, 8i64); i = i + 1i64; } n = n + 1i64; }
+    i = 0i64;
+    if (g.from_luma || (g.points_cb > 0i64)) { while (i < n) decreases (n - i) { g.around_cb[i] = raw u(r, 8i64); i = i + 1i64; } }
+    i = 0i64;
+    if (g.from_luma || (g.points_cr > 0i64)) { while (i < n) decreases (n - i) { g.around_cr[i] = raw u(r, 8i64); i = i + 1i64; } }
+    g.shift = 6i64 + (raw u(r, 2i64));
+    g.scale_shift = raw u(r, 2i64);
+    if (g.points_cb > 0i64) { g.cb = [raw u(r, 8i64), raw u(r, 8i64), raw u(r, 9i64)]; }
+    if (g.points_cr > 0i64) { g.cr = [raw u(r, 8i64), raw u(r, 8i64), raw u(r, 9i64)]; }
+    g.overlap = raw flag(r);
+    g.clip = raw flag(r);
+    p.grain = g;
+    pass NIL;
+};

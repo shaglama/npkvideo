@@ -1,0 +1,867 @@
+mod:mp4;
+
+// MP4 files (ISO/IEC 14496-12), whole ones and those in fragments, and QuickTime's as far as they are the same. The boxes that describe a film are kept as they are, and its tables are walked with cursors: a track costs
+// the same whether it has ten samples or ten million. Every number of a file is worked with in 64 bits. CVE-2026-96611 of FFmpeg was a width that lost its highest bit.
+//
+// Packets are only found here. Their bytes are read by whoever wants them.
+use "../contracts/video_types.npk".*;
+use "../../../npkaudio/src/contracts/audio_types.npk".{AudioCodec, bytes_of_sample};
+use "./byte_source.npk".*;
+
+fixed int64:FAR = 1152921504606846976i64;       // 2^60. Times stay below it, and can be added without a look
+
+// --- Numbers and boxes. Behind the end there are zeros
+pub func:big = int64(fixed uint8[]:b, int64:at, int64:n) never fails {
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { v = ((v & 36028797018963967i64) << 8i64) | (is ((at + i >= 0i64) && (at + i < b.len)) : b[at + i] => int64 : 0i64); i = i + 1i64; }
+    pass v;
+};
+func:signed = int64(int64:v) pure never fails { pass (is (v >= 2147483648i64) : v - 4294967296i64 : v); };
+// Of 64 bits, for a time or a place. What is beyond 2^60 stays there.
+func:big_time = int64(fixed uint8[]:b, int64:at) never fails {
+    int64:top = raw big(b, at, 4i64);
+    if (top >= 268435456i64) { pass (is (top >= 2147483648i64) : (raw most(top - 4294967296i64, -268435456i64)) << 32i64 : FAR); }
+    pass (top << 32i64) | (raw big(b, at + 4i64, 4i64));
+};
+func:near = int64(int64:v) pure never fails { pass (is (v > FAR) : FAR : (is (v < -FAR) : -FAR : v)); };
+func:times = int64(int64:a, int64:b) pure never fails { if ((a <= 0i64) || (b <= 0i64)) { pass 0i64; } pass (is (a > FAR / b) : FAR : a * b); };
+
+#[derive(Copy)]
+pub struct:Box = { int64:kind; int64:body; int64:stop; };       // `stop` is 0 when there is none
+pub fixed Box:NO_BOX = Box{ kind: 0i64, body: 0i64, stop: 0i64 };
+// The box that begins at `at`, in something that ends at `stop`. Only at the top a box may go on to the end of the file, which is not here: size 0 is no size.
+pub func:box_at = Box(fixed uint8[]:b, int64:at, int64:stop) never fails {
+    if ((at < 0i64) || (stop > b.len) || (at > stop - 8i64)) { pass NO_BOX; }
+    int64:size = raw big(b, at, 4i64);
+    int64:body = at + 8i64;
+    if (size == 1i64) { if (at > stop - 16i64) { pass NO_BOX; } size = raw big_time(b, body); body = at + 16i64; }
+    if ((size < body - at) || (size > stop - at)) { pass NO_BOX; }
+    pass Box{ kind: raw big(b, at + 4i64, 4i64), body: body, stop: at + size };
+};
+pub func:child = Box(fixed uint8[]:b, int64:from, int64:stop, int64:kind) never fails {
+    int64:at = from;
+    while (at < stop) decreases (stop - at) {
+        Box:x = raw box_at(b, at, stop);
+        if (x.stop <= at) { pass NO_BOX; }
+        if (x.kind == kind) { pass x; }
+        at = x.stop;
+    }
+    pass NO_BOX;
+};
+fixed int64:ftyp = 1718909296i64; fixed int64:moov = 1836019574i64; fixed int64:moof = 1836019558i64; fixed int64:mdat = 1835295092i64; fixed int64:free = 1718773093i64; fixed int64:skip = 1936419184i64; fixed int64:wide = 2003395685i64;
+fixed int64:styp = 1937013104i64; fixed int64:sidx = 1936286840i64; fixed int64:pnot = 1886285684i64; fixed int64:uuid = 1970628964i64; fixed int64:mvhd = 1836476516i64; fixed int64:trak = 1953653099i64; fixed int64:mvex = 1836475768i64;
+fixed int64:trex = 1953654136i64; fixed int64:cmov = 1668116342i64; fixed int64:tkhd = 1953196132i64; fixed int64:edts = 1701082227i64; fixed int64:elst = 1701606260i64; fixed int64:mdia = 1835297121i64; fixed int64:mdhd = 1835296868i64;
+fixed int64:hdlr = 1751411826i64; fixed int64:minf = 1835626086i64; fixed int64:stbl = 1937007212i64; fixed int64:stsd = 1937011556i64; fixed int64:stts = 1937011827i64; fixed int64:ctts = 1668576371i64; fixed int64:stsc = 1937011555i64;
+fixed int64:stsz = 1937011578i64; fixed int64:stz2 = 1937013298i64; fixed int64:stco = 1937007471i64; fixed int64:co64 = 1668232756i64; fixed int64:stss = 1937011571i64; fixed int64:vide = 1986618469i64; fixed int64:soun = 1936684398i64;
+fixed int64:traf = 1953653094i64; fixed int64:tfhd = 1952868452i64; fixed int64:tfdt = 1952867444i64; fixed int64:trun = 1953658222i64; fixed int64:colr = 1668246642i64; fixed int64:nclx = 1852009592i64; fixed int64:nclc = 1852009571i64;
+fixed int64:pasp = 1885434736i64; fixed int64:clap = 1668047216i64; fixed int64:esds = 1702061171i64; fixed int64:wave = 2002876005i64; fixed int64:pcmC = 1885564227i64;
+
+// --- What is known of a track beside what others see: where its tables are in `head`, and where it is read now
+#[derive(Copy)]
+struct:Mp4Cursor = {
+    int64:scale; int64:shift;                   // units of a second, and what is added to the times of its samples: an edit list says so
+    int64:until;                                // what comes at this time and later isn't a part of the film
+    int64:stts; int64:stts_count; int64:ctts; int64:ctts_count; int64:stsc; int64:stsc_count; int64:stco; int64:chunks; int64:place_bytes;
+    int64:stss; int64:syncs; bool:all_sync;
+    int64:stsz; int64:size_bits; int64:size; int64:samples;
+    bool:grouped;                               // every sample is a few bytes of sound: a packet has many
+    // The sample that is next
+    int64:sample; int64:dts;
+    int64:time_run; int64:time_left; int64:delta;
+    int64:shift_run; int64:shift_left;
+    int64:chunk_run; int64:chunk; int64:chunk_left; int64:place;
+    int64:sync_run;
+    // Fragments: what `trex` says, and the run of samples that is read now
+    int64:trex_delta; int64:trex_size; int64:trex_flags;
+    int64:piece;                                // which entry of `pieces` is next
+    int64:run_next; int64:run_stop; int64:run_left; int64:run_entry; int64:run_flags; int64:first_flags; bool:is_first;
+    int64:run_delta; int64:run_size; int64:run_usual;
+    int64:run_place;
+};
+#[derive(Copy)]
+struct:Mp4Piece = { int64:track; int64:body; int64:stop; int64:base; int64:dts; int64:delta; int64:size; int64:flags; };        // a `traf`
+pub struct:Mp4 = {
+    VideoStatus:status;
+    List<MediaTrack>:tracks;
+    List<bool>:wanted;                          // packets of the others are left out
+    buffer:head;                                // `moov`, and what MediaTrack.private_from means
+    int64:duration_us;
+    bool:in_fragments;
+    List<Mp4Cursor>:cursors;
+    int64:next_box; int64:first_box;            // where the file goes on behind `moov`
+    buffer:part; int64:part_at;                 // the `moof` that is read now
+    List<Mp4Piece>:pieces;
+    List<SeekMark>:marks; bool:marks_done;      // fragments that are known
+};
+func:no_cursor = Mp4Cursor() pure never fails {
+    pass Mp4Cursor{ scale: 0i64, shift: 0i64, until: FAR, stts: 0i64, stts_count: 0i64, ctts: 0i64, ctts_count: 0i64, stsc: 0i64, stsc_count: 0i64, stco: 0i64, chunks: 0i64, place_bytes: 4i64, stss: 0i64, syncs: 0i64, all_sync: true,
+        stsz: 0i64, size_bits: 32i64, size: 0i64, samples: 0i64, grouped: false, sample: 0i64, dts: 0i64, time_run: 0i64, time_left: 0i64, delta: 0i64, shift_run: 0i64, shift_left: 0i64, chunk_run: 0i64, chunk: 0i64,
+        chunk_left: 0i64, place: 0i64, sync_run: 0i64, trex_delta: 0i64, trex_size: 0i64, trex_flags: 0i64, piece: 0i64, run_next: 0i64, run_stop: 0i64, run_left: 0i64, run_entry: 0i64, run_flags: 0i64, first_flags: 0i64,
+        is_first: false, run_delta: 0i64, run_size: 0i64, run_usual: 0i64, run_place: 0i64 };
+};
+pub func:no_mp4 = Mp4(VideoStatus:s) never fails {
+    pass Mp4{ status: s, tracks: raw list_init::<MediaTrack>(2i64), wanted: raw list_init::<bool>(2i64), head: buffer_new(0i64), duration_us: 0i64, in_fragments: false, cursors: raw list_init::<Mp4Cursor>(2i64), next_box: 0i64,
+        first_box: 0i64, part: buffer_new(0i64), part_at: 0i64, pieces: raw list_init::<Mp4Piece>(4i64), marks: raw list_init::<SeekMark>(8i64), marks_done: false };
+};
+
+// --- Opening
+#[derive(Copy)]
+struct:TopBox = { VideoStatus:status; int64:kind; int64:bytes; };
+func:top_box = TopBox(ByteSource->:s, int64:at) never fails {
+    TopBox:t = TopBox{ status: VideoStatus.End, kind: 0i64, bytes: 0i64 };
+    int64:n = raw source_has(s, at, 16i64);
+    if (n < 8i64) { t.status = is (s.failed) : VideoStatus.ReadError : VideoStatus.End; pass t; }
+    fixed uint8[]:b = s.held[(at - s.from)...(at - s.from + n)];
+    t.kind = raw big(b, 4i64, 4i64);
+    t.bytes = raw big(b, 0i64, 4i64);
+    t.status = VideoStatus.Ok;
+    if (t.bytes == 0i64) { t.bytes = is (s.size >= 0i64) : s.size - at : FAR; pass t; }                 // to the end of the file
+    if (t.bytes == 1i64) { t.bytes = is (n < 16i64) : 0i64 : raw big_time(b, 8i64); if (t.bytes < 16i64) { t.status = VideoStatus.Damaged; } pass t; }
+    if (t.bytes < 8i64) { t.status = VideoStatus.Damaged; }
+    pass t;
+};
+func:is_usual_first = bool(int64:kind) pure never fails {
+    pass ((kind == ftyp) || (kind == moov) || (kind == mdat) || (kind == free) || (kind == skip) || (kind == wide) || (kind == styp) || (kind == pnot));
+};
+// Reads what the file says about itself. Of a film whose description comes last that needs a source that can go back.
+pub func:mp4_open = Mp4(ByteSource->:s) never fails {
+    int64:at = 0i64;
+    int64:first_data = -1i64;
+    while (true) decreases (FAR - at) {
+        TopBox:t = raw top_box(s, at);
+        if (at == 0i64) { if (!(raw is_usual_first(t.kind))) { pass (raw no_mp4(is (t.status == VideoStatus.ReadError) : t.status : VideoStatus.NotThis)); } }
+        if (t.status != VideoStatus.Ok) { pass (raw no_mp4(is (t.status == VideoStatus.End) : VideoStatus.Damaged : t.status)); }
+        if (t.kind == mdat) { if (!s.seekable) { pass (raw no_mp4(VideoStatus.NeedsSeeking)); } }
+        if (t.kind == moov) {
+            if (t.bytes > LARGEST_HEAD) { pass (raw no_mp4(VideoStatus.TooLarge)); }
+            if (!(raw sees(s, at, t.bytes))) { pass (raw no_mp4(is (s.failed) : VideoStatus.ReadError : VideoStatus.Damaged)); }
+            Mp4:m = raw no_mp4(VideoStatus.Ok);
+            m.head = raw copy_of(s.held[(at - s.from)...(at - s.from + t.bytes)]);
+            m.first_box = at + t.bytes;
+            m.next_box = m.first_box;
+            m.status = raw read_moov(@m);
+            if (m.in_fragments && (!s.seekable)) { drop pass_data(@m, s); }
+            pass move(m);
+        }
+        if (t.bytes > FAR - at) { pass (raw no_mp4(VideoStatus.Damaged)); }
+        at = at + t.bytes;
+    }
+    pass (raw no_mp4(VideoStatus.Damaged));
+};
+pub func:copy_of = buffer(fixed uint8[]:b) never fails {
+    buffer:c = buffer_new(b.len);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { c[i] = b[i]; i = i + 1i64; }
+    pass c;
+};
+func:read_moov = VideoStatus(Mp4->:m) never fails {
+    int64:n = m.head.len;
+    fixed uint8[]:b = m.head[0i64...n];
+    Box:top = raw box_at(b, 0i64, n);
+    if (top.stop == 0i64) { pass VideoStatus.Damaged; }
+    if ((raw child(b, top.body, top.stop, cmov)).stop > 0i64) { pass VideoStatus.Unsupported; }
+    Box:h = raw child(b, top.body, top.stop, mvhd);
+    if (h.stop - h.body < 20i64) { pass VideoStatus.Damaged; }
+    bool:long = b[h.body] == 1u8;
+    int64:scale = raw big(b, h.body + (is (long) : 20i64 : 12i64), 4i64);
+    int64:length = is (long) : raw big_time(b, h.body + 24i64) : raw big(b, h.body + 16i64, 4i64);
+    if (scale == 0i64) { pass VideoStatus.Damaged; }
+    if ((length < FAR) && (length != 4294967295i64)) { m.duration_us = raw in_us(length, scale); }
+    Box:more = raw child(b, top.body, top.stop, mvex);
+    m.in_fragments = (more.stop > 0i64);
+    int64:at = top.body;
+    while (at < top.stop) decreases (top.stop - at) {
+        Box:x = raw box_at(b, at, top.stop);
+        if (x.stop <= at) { break; }
+        if (x.kind == trak) {
+            if (m.tracks.count >= MOST_TRACKS) { pass VideoStatus.TooLarge; }
+            MediaTrack:t = raw no_track();
+            Mp4Cursor:c = raw no_cursor();
+            drop read_trak(b, x, scale, m.in_fragments, @t, @c);
+            if (more.stop > 0i64) { drop read_trex(b, more, t.id, @c); }
+            drop go_to_sample(b, @c, 0i64);
+            drop list_push(@m.tracks, t);
+            drop list_push(@m.cursors, c);
+            drop list_push(@m.wanted, t.status == VideoStatus.Ok);
+        }
+        at = x.stop;
+    }
+    pass (is (m.tracks.count == 0i64) : VideoStatus.Damaged : VideoStatus.Ok);
+};
+func:read_trex = NIL(fixed uint8[]:b, Box:more, int64:id, Mp4Cursor->:c) never fails {
+    int64:at = more.body;
+    while (at < more.stop) decreases (more.stop - at) {
+        Box:x = raw box_at(b, at, more.stop);
+        if (x.stop <= at) { pass NIL; }
+        if ((x.kind == trex) && (x.stop - x.body >= 24i64)) {
+            if ((raw big(b, x.body + 4i64, 4i64)) == id) { c.trex_delta = raw big(b, x.body + 12i64, 4i64); c.trex_size = raw big(b, x.body + 16i64, 4i64); c.trex_flags = raw big(b, x.body + 20i64, 4i64); pass NIL; }
+        }
+        at = x.stop;
+    }
+    pass NIL;
+};
+func:read_trak = NIL(fixed uint8[]:b, Box:x, int64:movie_scale, bool:in_fragments, MediaTrack->:t, Mp4Cursor->:c) never fails {
+    t.status = VideoStatus.Damaged;
+    Box:h = raw child(b, x.body, x.stop, tkhd);
+    if (h.stop - h.body < 84i64) { pass NIL; }
+    bool:long = b[h.body] == 1u8;
+    t.id = raw big(b, h.body + (is (long) : 20i64 : 12i64), 4i64);
+    t.is_default = (b[h.body + 3i64] & 1u8) != 0u8;
+    drop read_turn(b, h.body + (is (long) : 52i64 : 40i64), t);
+    Box:d = raw child(b, x.body, x.stop, mdia);
+    Box:dh = raw child(b, d.body, d.stop, mdhd);
+    if (dh.stop - dh.body < 24i64) { pass NIL; }
+    bool:dlong = b[dh.body] == 1u8;
+    c.scale = raw big(b, dh.body + (is (dlong) : 20i64 : 12i64), 4i64);
+    if (c.scale == 0i64) { pass NIL; }
+    int64:length = is (dlong) : raw big_time(b, dh.body + 24i64) : raw big(b, dh.body + 16i64, 4i64);
+    if ((length < FAR) && (length != 4294967295i64)) { t.duration_us = raw in_us(length, c.scale); }
+    int64:word = raw big(b, dh.body + (is (dlong) : 32i64 : 20i64), 2i64);
+    if ((word >= 1024i64) && (word != 21956i64)) { t.language = (((((word >> 10i64) & 31i64) + 96i64) << 16i64) | ((((word >> 5i64) & 31i64) + 96i64) << 8i64)) | ((word & 31i64) + 96i64); }       // 21956 is "und"
+    Box:k = raw child(b, d.body, d.stop, hdlr);
+    int64:what = raw big(b, k.body + 8i64, is (k.stop - k.body >= 12i64) : 4i64 : 0i64);
+    t.kind = is (what == vide) : TrackKind.Picture : (is (what == soun) : TrackKind.Sound : TrackKind.Other);
+    if (t.kind == TrackKind.Other) { t.status = VideoStatus.Unsupported; pass NIL; }
+    Box:i = raw child(b, d.body, d.stop, minf);
+    Box:l = raw child(b, i.body, i.stop, stbl);
+    Box:e = raw child(b, l.body, l.stop, stsd);
+    t.status = raw read_entry(b, e, t, c);
+    if (t.status != VideoStatus.Ok) { pass NIL; }
+    t.status = raw read_tables(b, l, in_fragments, c);
+    if (t.status != VideoStatus.Ok) { pass NIL; }
+    c.grouped = ((t.kind == TrackKind.Sound) && (c.size_bits == 0i64) && (c.size <= 64i64) && (raw bytes_of_sample(t.sound)) > 0i64);
+    Box:w = raw child(b, x.body, x.stop, edts);
+    t.status = raw read_edits(b, raw child(b, w.body, w.stop, elst), movie_scale, c);
+    pass NIL;
+};
+// The matrix of a film that somebody has recorded with a telephone
+func:read_turn = NIL(fixed uint8[]:b, int64:at, MediaTrack->:t) never fails {
+    int64:xx = raw signed(raw big(b, at, 4i64)); int64:xy = raw signed(raw big(b, at + 4i64, 4i64));
+    int64:yx = raw signed(raw big(b, at + 12i64, 4i64)); int64:yy = raw signed(raw big(b, at + 16i64, 4i64));
+    if ((xx == 0i64) && (yy == 0i64)) { if ((xy > 0i64) && (yx < 0i64)) { t.turn = 90i64; } if ((xy < 0i64) && (yx > 0i64)) { t.turn = 270i64; } }
+    if ((xy == 0i64) && (yx == 0i64) && (xx < 0i64) && (yy < 0i64)) { t.turn = 180i64; }
+    pass NIL;
+};
+// An empty edit, or several, and then one that plays all of it from some time on at its usual speed. Anything else would be another film than the one that is there.
+func:read_edits = VideoStatus(fixed uint8[]:b, Box:e, int64:movie_scale, Mp4Cursor->:c) never fails {
+    if (e.stop - e.body < 8i64) { pass VideoStatus.Ok; }
+    bool:long = b[e.body] == 1u8;
+    int64:each = is (long) : 20i64 : 12i64;
+    int64:n = raw least(raw big(b, e.body + 4i64, 4i64), (e.stop - e.body - 8i64) / each);
+    int64:empty = 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        int64:at = e.body + 8i64 + (i * each);
+        int64:length = is (long) : raw big_time(b, at) : raw big(b, at, 4i64);
+        int64:from = is (long) : raw big_time(b, at + 8i64) : raw signed(raw big(b, at + 4i64, 4i64));
+        int64:speed = raw big(b, at + each - 4i64, 4i64);
+        i = i + 1i64;
+        if (from < 0i64) { empty = raw near(empty + (raw most(length, 0i64))); continue; }
+        if ((speed != 65536i64) || (i < n)) { pass VideoStatus.Unsupported; }
+        c.shift = raw near((raw rescale(empty, c.scale, movie_scale)) - from);
+        if ((length > 0i64) && (length < 4294967295i64)) { c.until = raw near(from + (raw rescale(length, c.scale, movie_scale))); }
+    }
+    pass VideoStatus.Ok;
+};
+// t * to / of, rounded
+func:rescale = int64(int64:t, int64:to, int64:of) pure never fails {
+    if ((t <= 0i64) || (of <= 0i64)) { pass 0i64; }
+    int64:whole = t / of;
+    pass raw near((raw times(whole, to)) + ((((t - (whole * of)) * to) + (of >> 1i64)) / of));
+};
+
+// --- What the samples are made of
+func:read_entry = VideoStatus(fixed uint8[]:b, Box:e, MediaTrack->:t, Mp4Cursor->:c) never fails {
+    Box:x = raw box_at(b, e.body + 8i64, e.stop);
+    if (x.stop == 0i64) { pass VideoStatus.Damaged; }
+    if ((x.kind == 1701733238i64) || (x.kind == 1701733217i64)) { pass VideoStatus.Encrypted; }                 // encv, enca
+    if (t.kind == TrackKind.Picture) { pass (raw read_picture_entry(b, x, t)); }
+    pass (raw read_sound_entry(b, x, t));
+};
+func:describe = NIL(MediaTrack->:t, int64:from, int64:stop) never fails { t.private_from = from; t.private_bytes = raw most(stop - from, 0i64); pass NIL; };
+func:read_picture_entry = VideoStatus(fixed uint8[]:b, Box:x, MediaTrack->:t) never fails {
+    if (x.stop - x.body < 78i64) { pass VideoStatus.Damaged; }
+    t.width = raw big(b, x.body + 24i64, 2i64);
+    t.height = raw big(b, x.body + 26i64, 2i64);
+    int64:from = x.body + 78i64;
+    int64:box = 0i64;
+    pick (x.kind) {
+        (1635148593i64, 1635148595i64) { t.video = VideoCodec.H264; box = 1635148611i64; },         // avc1, avc3: avcC
+        (1752589105i64, 1751479857i64) { t.video = VideoCodec.Hevc; box = 1752589123i64; },         // hvc1, hev1: hvcC
+        (1635135537i64) { t.video = VideoCodec.Av1; box = 1635135811i64; },                         // av01: av1C
+        (1987063865i64) { t.video = VideoCodec.Vp9; box = 1987076931i64; },                         // vp09: vpcC
+        (1785750887i64, 1835692129i64) { t.video = VideoCodec.Mjpeg; },                             // jpeg, mjpa
+        (1836070006i64) {                                                                           // mp4v: MPEG-4, or a JPEG picture when esds says so
+            Box:d = raw child(b, from, x.stop, esds);
+            EsInfo:i = raw read_esds(b, d);
+            if (i.kind != 108i64) { pass VideoStatus.Unsupported; }
+            t.video = VideoCodec.Mjpeg;
+        },
+        (*) { pass VideoStatus.Unsupported; }
+    }
+    if (box != 0i64) {
+        Box:d = raw child(b, from, x.stop, box);
+        if ((d.stop <= d.body) && (x.kind != 1635148595i64) && (x.kind != 1751479857i64)) { pass VideoStatus.Damaged; }         // avc3 and hev1 may have it in their packets
+        drop describe(t, d.body, d.stop);
+    }
+    if ((t.width < 1i64) || (t.height < 1i64)) { pass VideoStatus.Damaged; }
+    if ((t.width > LARGEST_SIDE) || (t.height > LARGEST_SIDE)) { pass VideoStatus.TooLarge; }
+    Box:p = raw child(b, from, x.stop, pasp);
+    if (p.stop - p.body >= 8i64) { drop set_aspect(t, raw big(b, p.body, 4i64), raw big(b, p.body + 4i64, 4i64)); }
+    Box:k = raw child(b, from, x.stop, colr);
+    if (k.stop - k.body >= 10i64) {
+        int64:form = raw big(b, k.body, 4i64);
+        if ((form == nclx) || (form == nclc)) {
+            t.color = ColorInfo{ primaries: raw big(b, k.body + 4i64, 2i64), transfer: raw big(b, k.body + 6i64, 2i64), matrix: raw big(b, k.body + 8i64, 2i64),
+                                 full_range: (form == nclx) && (((raw big(b, k.body + 10i64, 1i64)) & 128i64) != 0i64) && (k.stop - k.body >= 11i64) };
+        }
+    }
+    Box:a = raw child(b, from, x.stop, clap);
+    if (a.stop - a.body >= 32i64) { drop read_clap(b, a.body, t); }
+    pass VideoStatus.Ok;
+};
+pub func:set_aspect = NIL(MediaTrack->:t, int64:x, int64:y) never fails {
+    if ((x < 1i64) || (y < 1i64)) { pass NIL; }
+    // No pixel is a hundred times wider than it is high
+    if ((x / y > 100i64) || (y / x > 100i64)) { pass NIL; }
+    t.aspect_x = x;
+    t.aspect_y = y;
+    pass NIL;
+};
+// The clean aperture: how large it is, and how far its middle is from that of the picture. All are fractions.
+func:read_clap = NIL(fixed uint8[]:b, int64:at, MediaTrack->:t) never fails {
+    int64[4]:v = [0i64, 0i64, 0i64, 0i64];      // in halves of a pixel
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) {
+        int64:n = raw signed(raw big(b, at + (8i64 * i), 4i64));
+        int64:d = raw signed(raw big(b, at + (8i64 * i) + 4i64, 4i64));
+        if (d <= 0i64) { pass NIL; }
+        v[i] = raw floor_of((4i64 * n) + d, 2i64 * d);
+        i = i + 1i64;
+    }
+    // A middle is that of the pixels, which begin with 0
+    int64:left = raw floor_of((2i64 * t.width) + (2i64 * v[2i64]) - v[0i64], 4i64);
+    int64:top = raw floor_of((2i64 * t.height) + (2i64 * v[3i64]) - v[1i64], 4i64);
+    int64:w = v[0i64] >> 1i64; int64:h = v[1i64] >> 1i64;
+    if ((left < 0i64) || (top < 0i64) || (w < 1i64) || (h < 1i64) || (left + w > t.width) || (top + h > t.height)) { pass NIL; }
+    t.crop_left = left; t.crop_top = top; t.crop_right = t.width - left - w; t.crop_bottom = t.height - top - h;
+    pass NIL;
+};
+#[derive(Copy)]
+struct:EsInfo = { int64:kind; int64:from; int64:stop; };        // which codec, and where its AudioSpecificConfig is
+func:read_esds = EsInfo(fixed uint8[]:b, Box:x) never fails {
+    EsInfo:i = EsInfo{ kind: 0i64, from: 0i64, stop: 0i64 };
+    int64:at = x.body + 4i64;
+    int64:turns = 0i64;
+    while ((turns < 8i64) && (at + 2i64 <= x.stop)) decreases (8i64 - turns) {
+        turns = turns + 1i64;
+        int64:tag = raw big(b, at, 1i64);
+        at = at + 1i64;
+        int64:size = 0i64;
+        int64:k = 0i64;
+        while (k < 4i64) decreases (4i64 - k) { int64:v = raw big(b, at, 1i64); at = at + 1i64; size = (size << 7i64) | (v & 127i64); k = is (v < 128i64) : 4i64 : k + 1i64; }
+        if (size > x.stop - at) { pass i; }
+        if (tag == 3i64) {
+            int64:flags = raw big(b, at + 2i64, 1i64);
+            at = at + 3i64;
+            if ((flags & 128i64) != 0i64) { at = at + 2i64; }
+            if ((flags & 64i64) != 0i64) { at = at + 1i64 + (raw big(b, at, 1i64)); }
+            if ((flags & 32i64) != 0i64) { at = at + 2i64; }
+            continue;
+        }
+        if (tag == 4i64) { i.kind = raw big(b, at, 1i64); at = at + 13i64; continue; }
+        if (tag == 5i64) { i.from = at; i.stop = at + size; pass i; }
+        at = at + size;
+    }
+    pass i;
+};
+func:read_sound_entry = VideoStatus(fixed uint8[]:b, Box:x, MediaTrack->:t) never fails {
+    if (x.stop - x.body < 28i64) { pass VideoStatus.Damaged; }
+    int64:version = raw big(b, x.body + 8i64, 2i64);                // QuickTime has more of them
+    t.channels = raw big(b, x.body + 16i64, 2i64);
+    t.bits = raw big(b, x.body + 18i64, 2i64);
+    t.rate = raw big(b, x.body + 24i64, 2i64);
+    int64:from = x.body + 28i64 + (is (version == 1i64) : 16i64 : (is (version == 2i64) : 36i64 : 0i64));
+    t.known_sound = true;
+    pick (x.kind) {
+        (1836069985i64) {                                           // mp4a
+            Box:d = raw child(b, from, x.stop, esds);
+            if (d.stop == 0i64) { Box:w = raw child(b, from, x.stop, wave); d = raw child(b, w.body, w.stop, esds); }
+            EsInfo:i = raw read_esds(b, d);
+            t.known_sound = (i.kind == 64i64);
+            if (!t.known_sound) { pass VideoStatus.Unsupported; }
+            t.sound = AudioCodec.AacLc;
+            drop describe(t, i.from, i.stop);
+        },
+        (1332770163i64) { t.sound = AudioCodec.Opus; Box:d = raw child(b, from, x.stop, 1682927731i64); if (d.stop == 0i64) { pass VideoStatus.Damaged; } drop describe(t, d.body, d.stop); t.preroll_us = 80000i64; t.rate = 48000i64; },       // Opus: dOps
+        (1716281667i64) { t.sound = AudioCodec.Flac; Box:d = raw child(b, from, x.stop, 1684425825i64); if (d.stop - d.body < 4i64) { pass VideoStatus.Damaged; } drop describe(t, d.body + 4i64, d.stop); },                                 // fLaC: dfLa
+        (1936684916i64) { t.sound = AudioCodec.PcmS16; if (t.bits != 16i64) { pass VideoStatus.Unsupported; } },                // sowt
+        (1768973165i64, 1718641517i64) {                            // ipcm, fpcm: pcmC says how large they are, and which byte is first
+            Box:d = raw child(b, from, x.stop, pcmC);
+            if (d.stop - d.body < 6i64) { pass VideoStatus.Damaged; }
+            t.bits = raw big(b, d.body + 5i64, 1i64);
+            bool:little = ((raw big(b, d.body + 4i64, 1i64)) & 1i64) != 0i64;
+            if (!little) { pass VideoStatus.Unsupported; }
+            if (x.kind == 1718641517i64) { if (t.bits == 32i64) { t.sound = AudioCodec.PcmF32; } else if (t.bits == 64i64) { t.sound = AudioCodec.PcmF64; } else { pass VideoStatus.Unsupported; } }
+            else { if (t.bits == 16i64) { t.sound = AudioCodec.PcmS16; } else if (t.bits == 24i64) { t.sound = AudioCodec.PcmS24; } else if (t.bits == 32i64) { t.sound = AudioCodec.PcmS32; } else { pass VideoStatus.Unsupported; } }
+        },
+        (*) { t.known_sound = false; pass VideoStatus.Unsupported; }
+    }
+    pass VideoStatus.Ok;
+};
+
+// --- Tables of samples
+// How many entries of `each` bytes a table has: as many as it says, and as there is room for
+func:entries = int64(fixed uint8[]:b, Box:x, int64:each) never fails {
+    if (x.stop - x.body < 8i64) { pass 0i64; }
+    pass raw least(raw big(b, x.body + 4i64, 4i64), (x.stop - x.body - 8i64) / each);
+};
+func:read_tables = VideoStatus(fixed uint8[]:b, Box:l, bool:in_fragments, Mp4Cursor->:c) never fails {
+    Box:x = raw child(b, l.body, l.stop, stts); c.stts = x.body + 8i64; c.stts_count = raw entries(b, x, 8i64);
+    x = raw child(b, l.body, l.stop, ctts); c.ctts = x.body + 8i64; c.ctts_count = raw entries(b, x, 8i64);
+    x = raw child(b, l.body, l.stop, stsc); c.stsc = x.body + 8i64; c.stsc_count = raw entries(b, x, 12i64);
+    x = raw child(b, l.body, l.stop, stss); c.stss = x.body + 8i64; c.syncs = raw entries(b, x, 4i64); c.all_sync = (x.stop == 0i64);
+    x = raw child(b, l.body, l.stop, stco); c.chunks = raw entries(b, x, 4i64); c.place_bytes = 4i64;
+    if (x.stop == 0i64) { x = raw child(b, l.body, l.stop, co64); c.chunks = raw entries(b, x, 8i64); c.place_bytes = 8i64; }
+    c.stco = x.body + 8i64;
+    x = raw child(b, l.body, l.stop, stsz);
+    if (x.stop - x.body >= 12i64) {
+        c.size = raw big(b, x.body + 4i64, 4i64);
+        c.samples = raw big(b, x.body + 8i64, 4i64);
+        c.size_bits = is (c.size > 0i64) : 0i64 : 32i64;
+        c.stsz = x.body + 12i64;
+    }
+    else {
+        x = raw child(b, l.body, l.stop, stz2);
+        if (x.stop - x.body >= 12i64) { c.size_bits = raw big(b, x.body + 7i64, 1i64); c.samples = raw big(b, x.body + 8i64, 4i64); c.stsz = x.body + 12i64; }
+        if ((c.size_bits != 4i64) && (c.size_bits != 8i64) && (c.size_bits != 16i64)) { c.samples = 0i64; }
+    }
+    if (c.size_bits > 0i64) { c.samples = raw least(c.samples, ((x.stop - x.body - 12i64) * 8i64) / c.size_bits); }
+    if (c.samples == 0i64) { pass (is (in_fragments) : VideoStatus.Ok : VideoStatus.End); }
+    if ((c.stts_count == 0i64) || (c.stsc_count == 0i64) || (c.chunks == 0i64)) { pass VideoStatus.Damaged; }
+    // The first entry is for the first chunk, and all samples are of the kind that was read. What a second kind is made of nobody looks at.
+    int64:i = 0i64;
+    int64:before = 0i64;
+    while (i < c.stsc_count) decreases (c.stsc_count - i) {
+        int64:first = raw big(b, c.stsc + (12i64 * i), 4i64);
+        if ((first <= before) || ((i == 0i64) && (first != 1i64))) { pass VideoStatus.Damaged; }
+        if ((raw big(b, c.stsc + (12i64 * i) + 8i64, 4i64)) != 1i64) { pass VideoStatus.Unsupported; }
+        before = first;
+        i = i + 1i64;
+    }
+    pass VideoStatus.Ok;
+};
+func:size_of = int64(fixed uint8[]:b, Mp4Cursor->:c, int64:n) never fails {
+    pick (c.size_bits) {
+        (0i64) { pass c.size; },
+        (32i64) { pass (raw big(b, c.stsz + (4i64 * n), 4i64)); },
+        (16i64) { pass (raw big(b, c.stsz + (2i64 * n), 2i64)); },
+        (8i64) { pass (raw big(b, c.stsz + n, 1i64)); },
+        (*) { int64:v = raw big(b, c.stsz + (n >> 1i64), 1i64); pass (is ((n & 1i64) == 0i64) : v >> 4i64 : v & 15i64); }
+    }
+};
+func:place_of = int64(fixed uint8[]:b, Mp4Cursor->:c, int64:chunk) never fails {
+    if ((chunk < 1i64) || (chunk > c.chunks)) { pass FAR; }
+    pass (is (c.place_bytes == 8i64) : raw big_time(b, c.stco + (8i64 * (chunk - 1i64))) : raw big(b, c.stco + (4i64 * (chunk - 1i64)), 4i64));
+};
+// To sample n, from wherever it was. Every table is walked once, entry by entry.
+func:go_to_sample = NIL(fixed uint8[]:b, Mp4Cursor->:c, int64:n) never fails {
+    c.sample = raw between(n, 0i64, c.samples);
+    int64:left = c.sample;
+    c.dts = 0i64;
+    c.time_run = 0i64;
+    while (c.time_run < c.stts_count) decreases (c.stts_count - c.time_run) {
+        int64:many = raw big(b, c.stts + (8i64 * c.time_run), 4i64);
+        c.delta = raw usual_delta(raw big(b, c.stts + (8i64 * c.time_run) + 4i64, 4i64));
+        c.time_run = c.time_run + 1i64;
+        c.time_left = many - left;
+        if (left < many) { c.dts = raw near(c.dts + (raw times(left, c.delta))); left = 0i64; break; }
+        c.dts = raw near(c.dts + (raw times(many, c.delta)));
+        left = left - many;
+    }
+    if (left > 0i64) { c.dts = raw near(c.dts + (raw times(left, c.delta))); }
+    if (c.time_left <= 0i64) { c.time_left = FAR; }             // the last one holds on
+    left = c.sample;
+    c.shift_run = 0i64;
+    c.shift_left = 0i64;
+    while (c.shift_run < c.ctts_count) decreases (c.ctts_count - c.shift_run) {
+        int64:many = raw big(b, c.ctts + (8i64 * c.shift_run), 4i64);
+        if (left < many) { c.shift_left = many - left; break; }
+        left = left - many;
+        c.shift_run = c.shift_run + 1i64;
+    }
+    // Chunks: runs of chunks that have equally many samples
+    left = c.sample;
+    c.chunk_run = 0i64;
+    c.chunk = 0i64;
+    c.chunk_left = 0i64;
+    while (c.chunk_run < c.stsc_count) decreases (c.stsc_count - c.chunk_run) {
+        int64:first = raw big(b, c.stsc + (12i64 * c.chunk_run), 4i64);
+        int64:each = raw big(b, c.stsc + (12i64 * c.chunk_run) + 4i64, 4i64);
+        int64:next = is (c.chunk_run + 1i64 < c.stsc_count) : raw big(b, c.stsc + (12i64 * (c.chunk_run + 1i64)), 4i64) : c.chunks + 1i64;
+        int64:many = raw times(raw most(next - first, 0i64), each);
+        c.chunk_run = c.chunk_run + 1i64;
+        if (left < many) {
+            c.chunk = first + (left / each);
+            int64:before = left % each;
+            c.chunk_left = each - before;
+            c.place = raw place_of(b, c, c.chunk);
+            int64:k = c.sample - before;
+            if (c.size_bits == 0i64) { c.place = raw near(c.place + (raw times(before, c.size))); k = c.sample; }
+            while (k < c.sample) decreases (c.sample - k) { c.place = raw near(c.place + (raw size_of(b, c, k))); k = k + 1i64; }
+            break;
+        }
+        left = left - many;
+    }
+    if (c.chunk_left == 0i64) { c.sample = c.samples; }          // there are no chunks for it any more
+    // The first sync sample that isn't before it
+    int64:low = 0i64;
+    int64:high = c.syncs;
+    while (low < high) decreases (high - low) {
+        int64:middle = (low + high) >> 1i64;
+        if ((raw big(b, c.stss + (4i64 * middle), 4i64)) <= c.sample) { low = middle + 1i64; } else { high = middle; }
+    }
+    c.sync_run = low;
+    pass NIL;
+};
+// Some writers have put negative ones there
+func:usual_delta = int64(int64:v) pure never fails { pass (is (v >= 2147483648i64) : 1i64 : v); };
+func:shift_now = int64(fixed uint8[]:b, Mp4Cursor->:c) never fails { pass (is (c.shift_left > 0i64) : raw signed(raw big(b, c.ctts + (8i64 * c.shift_run) + 4i64, 4i64)) : 0i64); };
+func:is_sync_now = bool(fixed uint8[]:b, Mp4Cursor->:c) never fails {
+    if (c.all_sync) { pass true; }
+    pass (is (c.sync_run < c.syncs) : (raw big(b, c.stss + (4i64 * c.sync_run), 4i64)) == c.sample + 1i64 : false);
+};
+// The packet that the cursor is at, and on to the next one
+func:take_sample = MediaPacket(fixed uint8[]:b, Mp4Cursor->:c, int64:track) never fails {
+    MediaPacket:p = NO_PACKET;
+    p.track = track;
+    p.from = c.place;
+    int64:many = 1i64;
+    if (c.grouped) { many = raw least(raw least(c.chunk_left, c.time_left), raw least(1024i64, c.samples - c.sample)); p.bytes = many * c.size; }
+    else { p.bytes = raw size_of(b, c, c.sample); }
+    p.key = raw is_sync_now(b, c);
+    drop give_times(@p, c, c.dts, raw shift_now(b, c), raw times(many, c.delta));
+    // On
+    c.sample = c.sample + many;
+    if (c.sample >= c.samples) { pass p; }
+    if ((p.key) && (!c.all_sync)) { c.sync_run = c.sync_run + 1i64; }
+    c.dts = raw near(c.dts + (raw times(many, c.delta)));
+    c.time_left = c.time_left - many;
+    while ((c.time_left <= 0i64) && (c.time_run < c.stts_count)) decreases (c.stts_count - c.time_run) {
+        c.time_left = raw big(b, c.stts + (8i64 * c.time_run), 4i64);
+        if (c.time_left > 0i64) { c.delta = raw usual_delta(raw big(b, c.stts + (8i64 * c.time_run) + 4i64, 4i64)); }
+        c.time_run = c.time_run + 1i64;
+    }
+    if (c.time_left <= 0i64) { c.time_left = FAR; }
+    if (c.shift_left > 0i64) {
+        c.shift_left = c.shift_left - many;
+        while ((c.shift_left <= 0i64) && (c.shift_run < c.ctts_count)) decreases (c.ctts_count - c.shift_run) {
+            c.shift_run = c.shift_run + 1i64;
+            if (c.shift_run < c.ctts_count) { c.shift_left = raw big(b, c.ctts + (8i64 * c.shift_run), 4i64); }
+        }
+    }
+    c.chunk_left = c.chunk_left - many;
+    c.place = raw near(c.place + p.bytes);
+    int64:turns = 0i64;
+    while ((c.chunk_left <= 0i64) && (c.chunk < c.chunks)) decreases (c.chunks - c.chunk) {
+        c.chunk = c.chunk + 1i64;
+        if (c.chunk_run < c.stsc_count) { if ((raw big(b, c.stsc + (12i64 * c.chunk_run), 4i64)) == c.chunk) { c.chunk_run = c.chunk_run + 1i64; } }
+        c.chunk_left = raw big(b, c.stsc + (12i64 * (raw most(c.chunk_run - 1i64, 0i64))) + 4i64, 4i64);
+        c.place = raw place_of(b, c, c.chunk);
+        turns = turns + 1i64;
+    }
+    if (c.chunk_left <= 0i64) { c.sample = c.samples; }
+    pass p;
+};
+func:give_times = NIL(MediaPacket->:p, Mp4Cursor->:c, int64:dts, int64:shift, int64:delta) never fails {
+    p.dts_us = raw in_us(raw near(dts + c.shift), c.scale);
+    p.pts_us = raw in_us(raw near(dts + shift + c.shift), c.scale);
+    p.duration_us = raw in_us(delta, c.scale);
+    int64:over = raw near(dts + shift + delta) - c.until;
+    if (over > 0i64) { p.discard_us = raw in_us(raw least(over, delta), c.scale); }
+    pass NIL;
+};
+
+// --- Packets
+// The next one of the tracks that are wanted. From a file they come by time, whatever order they are stored in; from a pipe as they are stored.
+pub func:mp4_next = VideoStatus(Mp4->:m, ByteSource->:s, MediaPacket->:out) never fails {
+    if (m.status != VideoStatus.Ok) { pass m.status; }
+    int64:n = m.tracks.count;
+    int64:best = -1i64;
+    int64:lowest = 0i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        Mp4Cursor:c = m.cursors[i];
+        if ((m.wanted[i]) && (c.sample < c.samples)) {
+            int64:v = is (s.seekable) : raw in_us(raw near(c.dts + c.shift), c.scale) : c.place;
+            if ((best < 0i64) || (v < lowest)) { best = i; lowest = v; }
+        }
+        i = i + 1i64;
+    }
+    if (best >= 0i64) {
+        Mp4Cursor:c = m.cursors[best];
+        MediaPacket:p = raw take_sample(m.head[0i64...m.head.len], @c, best);
+        m.cursors[best] = c;
+        <-out = p;
+        pass VideoStatus.Ok;
+    }
+    if (!m.in_fragments) { pass VideoStatus.End; }
+    int64:left = FAR - m.next_box;
+    while (left > 0i64) decreases left {
+        i = 0i64;
+        best = -1i64;
+        while (i < n) decreases (n - i) {
+            if (m.wanted[i]) {
+                Mp4Cursor:c = m.cursors[i];
+                bool:some = raw find_run(m.part[0i64...m.part.len], m.pieces[0i64...m.pieces.count], @c, i);
+                m.cursors[i] = c;
+                if (some) {
+                    int64:v = is (s.seekable) : raw in_us(raw near(c.dts + c.shift), c.scale) : c.run_place;
+                    if ((best < 0i64) || (v < lowest)) { best = i; lowest = v; }
+                }
+            }
+            i = i + 1i64;
+        }
+        if (best >= 0i64) {
+            Mp4Cursor:c = m.cursors[best];
+            MediaPacket:p = raw take_from_run(m.part[0i64...m.part.len], @c, best);
+            m.cursors[best] = c;
+            <-out = p;
+            pass VideoStatus.Ok;
+        }
+        VideoStatus:status = raw next_fragment(m, s);
+        if (status != VideoStatus.Ok) { pass status; }
+        left = raw least(left - 1i64, FAR - m.next_box);
+    }
+    pass VideoStatus.End;
+};
+
+// --- Fragments
+// Reads on to the next `moof` and lists what it has
+func:next_fragment = VideoStatus(Mp4->:m, ByteSource->:s) never fails {
+    while (true) decreases (FAR - m.next_box) {
+        int64:at = m.next_box;
+        TopBox:t = raw top_box(s, at);
+        if (t.status != VideoStatus.Ok) { pass t.status; }
+        if (t.bytes > FAR - at) { pass VideoStatus.End; }
+        m.next_box = at + t.bytes;
+        if (t.kind != moof) { continue; }
+        if (t.bytes > LARGEST_PACKET) { pass VideoStatus.TooLarge; }
+        if (!(raw sees(s, at, t.bytes))) { pass (is (s.failed) : VideoStatus.ReadError : VideoStatus.End); }
+        m.part = raw copy_of(s.held[(at - s.from)...(at - s.from + t.bytes)]);
+        m.part_at = at;
+        drop list_pieces(m);
+        drop pass_data(m, s);
+        pass VideoStatus.Ok;
+    }
+    pass VideoStatus.End;
+};
+// A pipe won't come back to the head of `mdat` when its samples have been read
+func:pass_data = NIL(Mp4->:m, ByteSource->:s) never fails {
+    TopBox:data = raw top_box(s, m.next_box);
+    if ((data.status == VideoStatus.Ok) && (data.kind == mdat) && (data.bytes < FAR - m.next_box)) { m.next_box = m.next_box + data.bytes; }
+    pass NIL;
+};
+func:list_pieces = NIL(Mp4->:m) never fails {
+    int64:size = m.part.len;
+    fixed uint8[]:b = m.part[0i64...size];
+    drop list_clear(@m.pieces);
+    int64:i = 0i64;
+    while (i < m.cursors.count) decreases (m.cursors.count - i) { Mp4Cursor:c = m.cursors[i]; c.piece = 0i64; c.run_next = 0i64; c.run_stop = 0i64; c.run_left = 0i64; m.cursors[i] = c; i = i + 1i64; }
+    Box:top = raw box_at(b, 0i64, size);
+    int64:at = top.body;
+    int64:base = m.part_at;
+    while (at < top.stop) decreases (top.stop - at) {
+        Box:x = raw box_at(b, at, top.stop);
+        if (x.stop <= at) { pass NIL; }
+        at = x.stop;
+        if (x.kind != traf) { continue; }
+        Box:h = raw child(b, x.body, x.stop, tfhd);
+        if (h.stop - h.body < 8i64) { continue; }
+        int64:flags = raw big(b, h.body + 1i64, 3i64);
+        int64:id = raw big(b, h.body + 4i64, 4i64);
+        Mp4Piece:p = Mp4Piece{ track: -1i64, body: x.body, stop: x.stop, base: base, dts: NO_TIME, delta: 0i64, size: 0i64, flags: 0i64 };
+        i = 0i64;
+        while (i < m.tracks.count) decreases (m.tracks.count - i) {
+            if ((m.tracks[i]).id == id) { Mp4Cursor:c = m.cursors[i]; p.track = i; p.delta = c.trex_delta; p.size = c.trex_size; p.flags = c.trex_flags; break; }
+            i = i + 1i64;
+        }
+        int64:k = h.body + 8i64;
+        if ((flags & 1i64) != 0i64) { p.base = raw big_time(b, k); k = k + 8i64; }
+        else if ((flags & 131072i64) != 0i64) { p.base = m.part_at; }               // default-base-is-moof
+        if ((flags & 2i64) != 0i64) { k = k + 4i64; }
+        if ((flags & 8i64) != 0i64) { p.delta = raw big(b, k, 4i64); k = k + 4i64; }
+        if ((flags & 16i64) != 0i64) { p.size = raw big(b, k, 4i64); k = k + 4i64; }
+        if ((flags & 32i64) != 0i64) { p.flags = raw big(b, k, 4i64); }
+        Box:d = raw child(b, x.body, x.stop, tfdt);
+        if (d.stop - d.body >= 8i64) { p.dts = is (b[d.body] == 1u8) : raw big_time(b, d.body + 4i64) : raw big(b, d.body + 4i64, 4i64); }
+        base = raw end_of_piece(b, @p);
+        if (p.track >= 0i64) { drop list_push(@m.pieces, p); }
+    }
+    pass NIL;
+};
+// Where its samples end: there those of the next one begin, if it doesn't say
+func:end_of_piece = int64(fixed uint8[]:b, Mp4Piece->:p) never fails {
+    int64:place = p.base;
+    int64:at = p.body;
+    while (at < p.stop) decreases (p.stop - at) {
+        Box:x = raw box_at(b, at, p.stop);
+        if (x.stop <= at) { pass place; }
+        at = x.stop;
+        if ((x.kind != trun) || (x.stop - x.body < 8i64)) { continue; }
+        int64:flags = raw big(b, x.body + 1i64, 3i64);
+        int64:many = raw big(b, x.body + 4i64, 4i64);
+        int64:k = x.body + 8i64;
+        if ((flags & 1i64) != 0i64) { place = raw near(p.base + (raw signed(raw big(b, k, 4i64)))); k = k + 4i64; }
+        if ((flags & 4i64) != 0i64) { k = k + 4i64; }
+        if ((flags & 512i64) == 0i64) { place = raw near(place + (raw times(many, p.size))); continue; }
+        int64:each = raw entry_bytes(flags);
+        int64:n = raw least(many, (x.stop - k) / each);
+        k = k + (is ((flags & 256i64) != 0i64) : 4i64 : 0i64);
+        int64:i = 0i64;
+        while (i < n) decreases (n - i) { place = raw near(place + (raw big(b, k + (i * each), 4i64))); i = i + 1i64; }
+    }
+    pass place;
+};
+func:entry_bytes = int64(int64:flags) pure never fails { pass 4i64 * (((flags >> 8i64) & 1i64) + ((flags >> 9i64) & 1i64) + ((flags >> 10i64) & 1i64) + ((flags >> 11i64) & 1i64)); };
+// Whether the track has a sample in this fragment that comes next, and where
+func:find_run = bool(fixed uint8[]:b, fixed Mp4Piece[]:pieces, Mp4Cursor->:c, int64:track) never fails {
+    while ((c.run_left <= 0i64) && (c.piece <= pieces.len)) decreases (((pieces.len - c.piece) * 4294967296i64) + (b.len - c.run_next)) {
+        if (c.run_next >= c.run_stop) {
+            while (c.piece < pieces.len) decreases (pieces.len - c.piece) { if (pieces[c.piece].track == track) { break; } c.piece = c.piece + 1i64; }
+            if (c.piece >= pieces.len) { pass false; }
+            Mp4Piece:p = pieces[c.piece];
+            c.piece = c.piece + 1i64;
+            c.run_next = p.body;
+            c.run_stop = p.stop;
+            c.run_place = p.base;
+            c.run_delta = p.delta; c.run_size = p.size; c.run_usual = p.flags;
+            if (p.dts != NO_TIME) { c.dts = p.dts; }
+            continue;
+        }
+        Box:x = raw box_at(b, c.run_next, c.run_stop);
+        if (x.stop <= c.run_next) { c.run_next = c.run_stop; continue; }
+        c.run_next = x.stop;
+        if ((x.kind != trun) || (x.stop - x.body < 8i64)) { continue; }
+        c.run_flags = raw big(b, x.body + 1i64, 3i64);
+        c.run_left = raw big(b, x.body + 4i64, 4i64);
+        int64:k = x.body + 8i64;
+        if ((c.run_flags & 1i64) != 0i64) { c.run_place = raw near((pieces[c.piece - 1i64].base) + (raw signed(raw big(b, k, 4i64)))); k = k + 4i64; }
+        c.is_first = ((c.run_flags & 4i64) != 0i64);
+        if (c.is_first) { c.first_flags = raw big(b, k, 4i64); k = k + 4i64; }
+        int64:each = raw entry_bytes(c.run_flags);
+        if (each > 0i64) { c.run_left = raw least(c.run_left, raw most(x.stop - k, 0i64) / each); }
+        // Samples without bytes and without anything that is said of them: there could be billions
+        else if (c.run_size == 0i64) { c.run_left = 0i64; }
+        c.run_entry = k;
+    }
+    pass c.run_left > 0i64;
+};
+func:take_from_run = MediaPacket(fixed uint8[]:b, Mp4Cursor->:c, int64:track) never fails {
+    MediaPacket:p = NO_PACKET;
+    p.track = track;
+    int64:k = c.run_entry;
+    int64:delta = c.run_delta; int64:flags = c.run_usual; int64:shift = 0i64;
+    p.bytes = c.run_size;
+    if ((c.run_flags & 256i64) != 0i64) { delta = raw big(b, k, 4i64); k = k + 4i64; }
+    if ((c.run_flags & 512i64) != 0i64) { p.bytes = raw big(b, k, 4i64); k = k + 4i64; }
+    if ((c.run_flags & 1024i64) != 0i64) { flags = raw big(b, k, 4i64); k = k + 4i64; }
+    else if (c.is_first) { flags = c.first_flags; }
+    if ((c.run_flags & 2048i64) != 0i64) { shift = raw signed(raw big(b, k, 4i64)); k = k + 4i64; }
+    c.is_first = false;
+    p.from = c.run_place;
+    p.key = ((flags & 65536i64) == 0i64);
+    drop give_times(@p, c, c.dts, shift, delta);
+    c.run_entry = k;
+    c.run_left = c.run_left - 1i64;
+    c.run_place = raw near(c.run_place + p.bytes);
+    c.dts = raw near(c.dts + delta);
+    pass p;
+};
+
+// --- Going somewhere else
+func:pts_of = int64(fixed uint8[]:b, Mp4Cursor->:c, int64:sample) never fails {
+    Mp4Cursor:k = <-c;
+    drop go_to_sample(b, @k, sample);
+    pass raw in_us(raw near(k.dts + (raw shift_now(b, @k)) + k.shift), k.scale);
+};
+// The last sample from which everything can be seen that is there at time t, or the first one
+func:sync_before = int64(fixed uint8[]:b, Mp4Cursor->:c, int64:t) never fails {
+    int64:low = 0i64;
+    int64:high = is (c.all_sync) : c.samples : c.syncs;
+    while (high - low > 1i64) decreases (high - low) {
+        int64:middle = (low + high) >> 1i64;
+        int64:n = is (c.all_sync) : middle : (raw big(b, c.stss + (4i64 * middle), 4i64)) - 1i64;
+        if ((raw pts_of(b, c, n)) <= t) { low = middle; } else { high = middle; }
+    }
+    pass (is (c.all_sync) : low : (is (c.syncs > 0i64) : raw most((raw big(b, c.stss + (4i64 * low), 4i64)) - 1i64, 0i64) : 0i64));
+};
+// In a file without fragments packets go on from here: those of pictures with the last key picture at `t` or before it, those of sound with the last one at `t` less what its decoder needs to get going.
+pub func:mp4_seek = NIL(Mp4->:m, int64:t) never fails {
+    int64:i = 0i64;
+    while (i < m.cursors.count) decreases (m.cursors.count - i) {
+        Mp4Cursor:c = m.cursors[i];
+        MediaTrack:q = m.tracks[i];
+        if (c.samples > 0i64) {
+            fixed uint8[]:b = m.head[0i64...m.head.len];
+            int64:n = raw sync_before(b, @c, t - q.preroll_us);
+            drop go_to_sample(b, @c, n);
+            m.cursors[i] = c;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// In one with fragments they go on with the one that begins at `place`
+pub func:mp4_start_at = NIL(Mp4->:m, int64:place) never fails {
+    int64:i = 0i64;
+    while (i < m.cursors.count) decreases (m.cursors.count - i) {
+        Mp4Cursor:c = m.cursors[i];
+        c.piece = 0i64; c.run_left = 0i64; c.run_next = 0i64; c.run_stop = 0i64;
+        // Samples of `moov` come before all fragments
+        if (c.samples > 0i64) { if (place <= m.first_box) { drop go_to_sample(m.head[0i64...m.head.len], @c, 0i64); } else { c.sample = c.samples; } }
+        m.cursors[i] = c;
+        i = i + 1i64;
+    }
+    m.part = buffer_new(0i64);
+    drop list_clear(@m.pieces);
+    m.next_box = place;
+    pass NIL;
+};
+// Fragments that are known, so that the last of them is behind time t, or there are no more
+pub func:mp4_know = NIL(Mp4->:m, ByteSource->:s, int64:t) never fails {
+    if (m.marks_done) { pass NIL; }
+    int64:n = m.marks.count;
+    int64:at = m.first_box;
+    if (n > 0i64) { if ((m.marks[n - 1i64]).time_us > t) { pass NIL; } at = (m.marks[n - 1i64]).place; }
+    else { drop list_push(@m.marks, SeekMark{ time_us: 0i64, place: m.first_box }); }
+    drop mp4_start_at(m, at);
+    while (at < FAR) decreases (FAR - at) {
+        if ((raw next_fragment(m, s)) != VideoStatus.Ok) { break; }
+        at = raw most(at + 1i64, m.next_box);
+        int64:time = raw piece_time(m);
+        int64:last = m.marks.count - 1i64;
+        if ((time == NO_TIME) || (m.part_at <= (m.marks[last]).place)) { continue; }
+        drop list_push(@m.marks, SeekMark{ time_us: time, place: m.part_at });
+        if (time > t) { pass NIL; }
+    }
+    m.marks_done = true;
+    pass NIL;
+};
+// When the fragment begins, by the first track of it that is wanted: that of the pictures, if there is one
+func:piece_time = int64(Mp4->:m) never fails {
+    int64:time = NO_TIME;
+    int64:i = 0i64;
+    while (i < m.pieces.count) decreases (m.pieces.count - i) {
+        Mp4Piece:p = m.pieces[i];
+        i = i + 1i64;
+        if ((p.track < 0i64) || (p.track >= m.cursors.count) || (p.dts == NO_TIME)) { continue; }
+        if (!(m.wanted[p.track])) { continue; }
+        Mp4Cursor:c = m.cursors[p.track];
+        bool:picture = ((m.tracks[p.track]).kind == TrackKind.Picture);
+        if (picture || (time == NO_TIME)) { time = raw in_us(raw near(p.dts + c.shift), c.scale); }
+        if (picture) { pass time; }
+    }
+    pass time;
+};

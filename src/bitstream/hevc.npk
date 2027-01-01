@@ -1,0 +1,645 @@
+mod:hevc;
+
+// HEVC (ITU-T H.265) up to the slices themselves: parameter sets, slice headers, and which pictures are referred to. Profiles Main and Main 10.
+use "../contracts/video_types.npk".*;
+use "./header_bits.npk".*;
+
+#[derive(Copy)]
+pub struct:HevcProfile = { int64:profile; int64:tier; int64:level; int64:source; };      // `source`: the four flags about progressive, interlaced, not packed, and frames only
+#[derive(Copy)]
+pub struct:HevcKept = { int64[7]:pictures; int64[7]:reorder; int64[7]:latency; };        // of each layer of time: max_dec_pic_buffering_minus1, max_num_reorder_pics, max_latency_increase_plus1
+pub struct:HevcVps = { bool:good; int64:id; int64:layers; bool:nesting; HevcProfile:profile; bool:ordering; HevcKept:kept; bool:timing; int64:tick_units; int64:tick_scale; bool:steady; int64:ticks; };
+// Which pictures are kept, said by how far they are away. Either by itself, or by what is different from another one
+pub struct:HevcSet = {
+    bool:derived; int64:from; int64:sign; int64:far; int64:used_marks; int64:delta_marks;       // delta_idx_minus1, delta_rps_sign, abs_delta_rps_minus1, used_by_curr_pic_flag and use_delta_flag as they are written
+    int64:before; int64:after; int64[16]:delta; int64:used;                                      // first those before the picture, then those after it; `used` has a bit for each
+};
+pub struct:HevcLists = { List<int64>:list; int64[8]:dc; };      // 6 of 16 numbers, 6 of 64, 6 of 64, 2 of 64; and the first numbers of the last 8. Empty when nobody asks for them
+pub struct:HevcSps = {
+    bool:good; bool:foreign; int64:id; int64:vps; int64:layers; bool:nesting; HevcProfile:profile;          // `foreign`: with extensions that no profile here has
+    int64:chroma; bool:separate_planes; int64:width; int64:height; bool:window; int64:crop_left; int64:crop_right; int64:crop_top; int64:crop_bottom;
+    int64:depth_luma; int64:depth_chroma; int64:poc_bits; bool:ordering; HevcKept:kept;
+    int64:min_block; int64:block_steps; int64:min_transform; int64:transform_steps; int64:depth_inter; int64:depth_intra;
+    bool:scaling; bool:lists_there; HevcLists:lists;
+    bool:amp; bool:sao; bool:pcm; int64:pcm_luma; int64:pcm_chroma; int64:pcm_min; int64:pcm_steps; bool:pcm_unfiltered;
+    int64:sets; List<HevcSet>:set;                // the last place is for that of a slice
+    bool:long_terms; int64:long_count; int64[32]:long_lsb; int64:long_used; bool:motion; bool:smoothing;
+    bool:vui; int64:aspect_x; int64:aspect_y; ColorInfo:color; bool:timing; int64:tick_units; int64:tick_scale; bool:fields; bool:limited; int64:min_segments;
+};
+pub struct:HevcPps = {
+    bool:good; bool:foreign; int64:id; int64:sps; bool:dependent; bool:output; int64:extra; bool:hiding; bool:cabac_init; int64:refs_0; int64:refs_1; int64:qp; bool:constrained_intra; bool:transform_skip;
+    bool:qp_delta; int64:qp_depth; int64:cb; int64:cr; bool:slice_chroma; bool:weighted; bool:weighted_b; bool:bypass; bool:tiles; bool:wavefront;
+    int64:columns; int64:rows; bool:uniform; int64[20]:column; int64[22]:row; bool:across_tiles; bool:across_slices;
+    bool:deblocking; bool:deblocking_override; bool:deblocking_off; int64:beta; int64:tc; bool:lists_there; HevcLists:lists; bool:reorders; int64:merge; bool:slice_extension; bool:extension;
+};
+func:empty_kept = HevcKept() pure never fails { pass HevcKept{ pictures: [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64], reorder: [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64], latency: [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64] }; };
+fixed HevcProfile:NO_PROFILE = HevcProfile{ profile: 0i64, tier: 0i64, level: 0i64, source: 0i64 };
+func:empty_lists = HevcLists() never fails { pass HevcLists{ list: raw list_init::<int64>(1i64), dc: [] }; };
+func:empty_vps = HevcVps() never fails {
+    pass HevcVps{ good: false, id: 0i64, layers: 1i64, nesting: false, profile: NO_PROFILE, ordering: false, kept: raw empty_kept(), timing: false, tick_units: 0i64, tick_scale: 0i64, steady: false, ticks: 0i64 };
+};
+func:empty_sps = HevcSps() never fails {
+    pass HevcSps{ good: false, foreign: false, id: 0i64, vps: 0i64, layers: 1i64, nesting: false, profile: NO_PROFILE, chroma: 1i64, separate_planes: false, width: 0i64, height: 0i64, window: false, crop_left: 0i64, crop_right: 0i64, crop_top: 0i64,
+        crop_bottom: 0i64, depth_luma: 8i64, depth_chroma: 8i64, poc_bits: 4i64, ordering: false, kept: raw empty_kept(), min_block: 3i64, block_steps: 0i64, min_transform: 2i64, transform_steps: 0i64, depth_inter: 0i64, depth_intra: 0i64,
+        scaling: false, lists_there: false, lists: raw empty_lists(), amp: false, sao: false, pcm: false, pcm_luma: 0i64, pcm_chroma: 0i64, pcm_min: 0i64, pcm_steps: 0i64, pcm_unfiltered: false, sets: 0i64, set: raw list_init::<HevcSet>(1i64), long_terms: false, long_count: 0i64,
+        long_lsb: [], long_used: 0i64, motion: false, smoothing: false, vui: false, aspect_x: 1i64, aspect_y: 1i64, color: NO_COLOR_INFO, timing: false, tick_units: 0i64, tick_scale: 0i64, fields: false, limited: false, min_segments: 0i64 };
+};
+func:empty_pps = HevcPps() never fails {
+    pass HevcPps{ good: false, foreign: false, id: 0i64, sps: 0i64, dependent: false, output: false, extra: 0i64, hiding: false, cabac_init: false, refs_0: 1i64, refs_1: 1i64, qp: 0i64, constrained_intra: false, transform_skip: false, qp_delta: false,
+        qp_depth: 0i64, cb: 0i64, cr: 0i64, slice_chroma: false, weighted: false, weighted_b: false, bypass: false, tiles: false, wavefront: false, columns: 1i64, rows: 1i64, uniform: true, column: [], row: [], across_tiles: true, across_slices: false,
+        deblocking: false, deblocking_override: false, deblocking_off: false, beta: 0i64, tc: 0i64, lists_there: false, lists: raw empty_lists(), reorders: false, merge: 2i64, slice_extension: false, extension: false };
+};
+
+func:read_profile = HevcProfile(HeaderBits->:r, int64:layers) never fails {
+    HevcProfile:p = NO_PROFILE;
+    discard(raw u(r, 2i64));
+    p.tier = raw u(r, 1i64);
+    p.profile = raw u(r, 5i64);
+    int64:fits = 0i64;
+    int64:i = 0i64;
+    while (i < 32i64) decreases (32i64 - i) { if (raw flag(r)) { fits = fits | (1i64 << i); } i = i + 1i64; }
+    if ((p.profile == 0i64) || (p.profile > 2i64)) { p.profile = is ((fits & 2i64) != 0i64) : 1i64 : (is ((fits & 4i64) != 0i64) : 2i64 : p.profile); }
+    i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { p.source = (p.source << 1i64) | (raw u(r, 1i64)); i = i + 1i64; }
+    drop skip(r, 44i64);
+    p.level = raw u(r, 8i64);
+    int64:there = 0i64;
+    i = 0i64;
+    while (i < layers - 1i64) decreases (layers - i) { there = there | ((raw u(r, 1i64)) << (2i64 * i)); there = there | ((raw u(r, 1i64)) << ((2i64 * i) + 1i64)); i = i + 1i64; }
+    if (layers > 1i64) { while (i < 8i64) decreases (8i64 - i) { discard(raw u(r, 2i64)); i = i + 1i64; } }
+    i = 0i64;
+    while (i < 2i64 * (layers - 1i64)) decreases (2i64 * layers - i) { if (((there >> i) & 1i64) != 0i64) { drop skip(r, is ((i & 1i64) == 0i64) : 88i64 : 8i64); } i = i + 1i64; }
+    pass p;
+};
+// What is said once counts for all layers
+func:read_kept = NIL(HeaderBits->:r, int64:layers, bool:each, HevcKept->:k) never fails {
+    int64:i = is (each) : 0i64 : layers - 1i64;
+    while (i < layers) decreases (layers - i) {
+        k.pictures[i] = raw ue(r, 15i64);
+        k.reorder[i] = raw ue(r, k.pictures[i]);
+        k.latency[i] = raw ue(r, 4294967294i64);
+        i = i + 1i64;
+    }
+    if (!each) { i = 0i64; while (i < layers - 1i64) decreases (layers - i) { k.pictures[i] = k.pictures[layers - 1i64]; k.reorder[i] = k.reorder[layers - 1i64]; k.latency[i] = k.latency[layers - 1i64]; i = i + 1i64; } }
+    pass NIL;
+};
+func:read_hevc_vps = HevcVps(HeaderBits->:r) never fails {
+    HevcVps:v = raw empty_vps();
+    v.id = raw u(r, 4i64);
+    discard(raw flag(r)); discard(raw flag(r)); discard(raw u(r, 6i64));
+    v.layers = 1i64 + (raw u(r, 3i64));
+    v.nesting = raw flag(r);
+    discard(raw u(r, 16i64));
+    if (v.layers > 7i64) { pass v; }
+    v.profile = raw read_profile(r, v.layers);
+    v.ordering = raw flag(r);
+    drop read_kept(r, v.layers, v.ordering, @v.kept);
+    int64:most_id = raw u(r, 6i64);
+    int64:sets = raw ue(r, 1023i64);
+    while ((sets > 0i64) && (!r.bad)) decreases sets { int64:i = 0i64; while (i <= most_id) decreases (most_id + 1i64 - i) { discard(raw u(r, 1i64)); i = i + 1i64; } sets = sets - 1i64; }
+    v.timing = raw flag(r);
+    if (v.timing) { v.tick_units = raw u(r, 32i64); v.tick_scale = raw u(r, 32i64); v.steady = raw flag(r); if (v.steady) { v.ticks = raw ue(r, 4294967294i64); } }
+    v.good = !r.bad;
+    pass v;
+};
+
+// --- Scaling lists
+func:intra_list = int64(int64:k) pure never fails {
+    uint8[64]:t = [16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 17u8, 16u8, 17u8, 16u8, 17u8, 18u8, 17u8, 18u8, 18u8, 17u8, 18u8, 21u8, 19u8, 20u8, 21u8, 20u8, 19u8, 21u8, 24u8, 22u8, 22u8, 24u8,
+        24u8, 22u8, 22u8, 24u8, 25u8, 25u8, 27u8, 30u8, 27u8, 25u8, 25u8, 29u8, 31u8, 35u8, 35u8, 31u8, 29u8, 36u8, 41u8, 44u8, 41u8, 36u8, 47u8, 54u8, 54u8, 47u8, 65u8, 70u8, 65u8, 88u8, 88u8, 115u8];
+    pass t[k & 63i64] => int64;
+};
+func:inter_list = int64(int64:k) pure never fails {
+    uint8[64]:t = [16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 16u8, 17u8, 17u8, 17u8, 17u8, 17u8, 18u8, 18u8, 18u8, 18u8, 18u8, 18u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 20u8, 24u8, 24u8, 24u8, 24u8,
+        24u8, 24u8, 24u8, 24u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 25u8, 28u8, 28u8, 28u8, 28u8, 28u8, 28u8, 33u8, 33u8, 33u8, 33u8, 33u8, 41u8, 41u8, 41u8, 41u8, 54u8, 54u8, 54u8, 71u8, 71u8, 91u8];
+    pass t[k & 63i64] => int64;
+};
+// Where list m of a size begins in HevcLists, and what it is when nobody says it. Of the largest size there are two
+pub func:list_at = int64(int64:size, int64:m) pure never fails { pass is (size == 0i64) : 16i64 * m : 96i64 + (384i64 * (size - 1i64)) + (64i64 * m); };
+func:usual_scaling = NIL(HevcLists->:l, int64:size, int64:m) never fails {
+    int64:n = is (size == 0i64) : 16i64 : 64i64;
+    int64:at = raw list_at(size, m);
+    bool:intra = m < (is (size == 3i64) : 1i64 : 3i64);
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) { l.list[at + k] = is (size == 0i64) : 16i64 : (is (intra) : raw intra_list(k) : raw inter_list(k)); k = k + 1i64; }
+    if (size >= 2i64) { l.dc[(6i64 * (size - 2i64)) + m] = 16i64; }
+    pass NIL;
+};
+func:usual_lists = NIL(HevcLists->:l) never fails {
+    drop make_zeros(@l.list, 992i64);
+    int64:size = 0i64;
+    while (size < 4i64) decreases (4i64 - size) { int64:m = 0i64; while (m < (is (size == 3i64) : 2i64 : 6i64)) decreases (6i64 - m) { drop usual_scaling(l, size, m); m = m + 1i64; } size = size + 1i64; }
+    pass NIL;
+};
+func:read_lists = NIL(HeaderBits->:r, HevcLists->:l) never fails {
+    int64:size = 0i64;
+    while (size < 4i64) decreases (4i64 - size) {
+        int64:m = 0i64;
+        int64:n = is (size == 0i64) : 16i64 : 64i64;
+        while (m < (is (size == 3i64) : 2i64 : 6i64)) decreases (6i64 - m) {
+            int64:at = raw list_at(size, m);
+            if (!(raw flag(r))) {
+                int64:back = raw ue(r, m);
+                if (back == 0i64) { drop usual_scaling(l, size, m); }
+                else {
+                    int64:from = raw list_at(size, m - back);
+                    int64:k = 0i64;
+                    while (k < n) decreases (n - k) { l.list[at + k] = l.list[from + k]; k = k + 1i64; }
+                    if (size >= 2i64) { l.dc[(6i64 * (size - 2i64)) + m] = l.dc[(6i64 * (size - 2i64)) + m - back]; }
+                }
+            }
+            else {
+                int64:next = 8i64;
+                if (size >= 2i64) { next = 8i64 + (raw se(r, -7i64, 247i64)); l.dc[(6i64 * (size - 2i64)) + m] = next; }
+                int64:k = 0i64;
+                while (k < n) decreases (n - k) { next = (next + (raw se(r, -128i64, 127i64)) + 256i64) & 255i64; l.list[at + k] = next; k = k + 1i64; }
+            }
+            m = m + 1i64;
+        }
+        size = size + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Sets of pictures (clause 7.4.8). A set is read into place n of an SPS; that of a slice into the last one, and there `n` is how many there are
+func:put_delta = NIL(HevcSet->:s, int64:d, int64:used) never fails {
+    int64:n = s.before + s.after;
+    if (n >= 16i64) { pass NIL; }
+    s.delta[n] = d;
+    s.used = s.used | (used << n);
+    if (d < 0i64) { s.before = s.before + 1i64; } else { s.after = s.after + 1i64; }
+    pass NIL;
+};
+func:no_set = HevcSet() never fails { pass HevcSet{ derived: false, from: 0i64, sign: 0i64, far: 0i64, used_marks: 0i64, delta_marks: 0i64, before: 0i64, after: 0i64, delta: [], used: 0i64 }; };
+func:read_set = bool(HeaderBits->:r, HevcSps->:q, int64:n, bool:of_slice) never fails {
+    HevcSet:s = raw no_set();
+    if (n > 0i64) { s.derived = raw flag(r); }
+    if (s.derived) {
+        if (of_slice) { s.from = raw ue(r, n - 1i64); }
+        s.sign = raw u(r, 1i64);
+        s.far = raw ue(r, 32767i64);
+        int64:d = is (s.sign == 1i64) : -(s.far + 1i64) : s.far + 1i64;
+        HevcSet->:o = @q.set[n - 1i64 - s.from];
+        int64:count = o.before + o.after;
+        int64:i = 0i64;
+        while (i <= count) decreases (count + 1i64 - i) {
+            if (raw flag(r)) { s.used_marks = s.used_marks | (1i64 << i); s.delta_marks = s.delta_marks | (1i64 << i); }
+            else if (raw flag(r)) { s.delta_marks = s.delta_marks | (1i64 << i); }
+            i = i + 1i64;
+        }
+        if (r.bad) { pass false; }
+        // Those before the picture, the nearest first, and then those after it
+        int64:total = 0i64;
+        i = o.after - 1i64;
+        while (i >= 0i64) decreases (i + 1i64) { int64:j = o.before + i; if ((o.delta[j] + d < 0i64) && (((s.delta_marks >> j) & 1i64) != 0i64)) { drop put_delta(@s, o.delta[j] + d, (s.used_marks >> j) & 1i64); total = total + 1i64; } i = i - 1i64; }
+        if ((d < 0i64) && (((s.delta_marks >> count) & 1i64) != 0i64)) { drop put_delta(@s, d, (s.used_marks >> count) & 1i64); total = total + 1i64; }
+        i = 0i64;
+        while (i < o.before) decreases (o.before - i) { if ((o.delta[i] + d < 0i64) && (((s.delta_marks >> i) & 1i64) != 0i64)) { drop put_delta(@s, o.delta[i] + d, (s.used_marks >> i) & 1i64); total = total + 1i64; } i = i + 1i64; }
+        i = o.before - 1i64;
+        while (i >= 0i64) decreases (i + 1i64) { if ((o.delta[i] + d > 0i64) && (((s.delta_marks >> i) & 1i64) != 0i64)) { drop put_delta(@s, o.delta[i] + d, (s.used_marks >> i) & 1i64); total = total + 1i64; } i = i - 1i64; }
+        if ((d > 0i64) && (((s.delta_marks >> count) & 1i64) != 0i64)) { drop put_delta(@s, d, (s.used_marks >> count) & 1i64); total = total + 1i64; }
+        i = 0i64;
+        while (i < o.after) decreases (o.after - i) { int64:j = o.before + i; if ((o.delta[j] + d > 0i64) && (((s.delta_marks >> j) & 1i64) != 0i64)) { drop put_delta(@s, o.delta[j] + d, (s.used_marks >> j) & 1i64); total = total + 1i64; } i = i + 1i64; }
+        if (total > 16i64) { r.bad = true; }
+    }
+    else {
+        int64:before = raw ue(r, 16i64);
+        int64:after = raw ue(r, 16i64 - before);
+        int64:at = 0i64;
+        int64:i = 0i64;
+        while (i < before + after) decreases (before + after - i) {
+            if (i == before) { at = 0i64; }
+            int64:step = 1i64 + (raw ue(r, 32767i64));
+            at = is (i < before) : at - step : at + step;
+            drop put_delta(@s, at, raw u(r, 1i64));
+            i = i + 1i64;
+        }
+    }
+    if (r.bad) { pass false; }
+    q.set[is (of_slice) : 64i64 : n] = s;
+    pass true;
+};
+
+func:read_hrd = NIL(HeaderBits->:r, int64:layers) never fails {
+    bool:nal = raw flag(r);
+    bool:vcl = raw flag(r);
+    bool:parts = false;
+    if (nal || vcl) {
+        parts = raw flag(r);
+        if (parts) { discard(raw u(r, 8i64)); discard(raw u(r, 5i64)); discard(raw u(r, 1i64)); discard(raw u(r, 5i64)); }
+        discard(raw u(r, 4i64)); discard(raw u(r, 4i64));
+        if (parts) { discard(raw u(r, 4i64)); }
+        discard(raw u(r, 5i64)); discard(raw u(r, 5i64)); discard(raw u(r, 5i64));
+    }
+    int64:i = 0i64;
+    while (i < layers) decreases (layers - i) {
+        bool:steady = raw flag(r);
+        if (!steady) { steady = raw flag(r); }
+        bool:low = false;
+        int64:n = 1i64;
+        if (steady) { discard(raw ue(r, 2047i64)); } else { low = raw flag(r); }
+        if (!low) { n = 1i64 + (raw ue(r, 31i64)); }
+        int64:k = is (nal) : 0i64 : n;
+        int64:stop = is (vcl) : 2i64 * n : n;
+        while (k < stop) decreases (stop - k) {
+            discard(raw ue(r, 4294967294i64)); discard(raw ue(r, 4294967294i64));
+            if (parts) { discard(raw ue(r, 4294967294i64)); discard(raw ue(r, 4294967294i64)); }
+            discard(raw flag(r));
+            k = k + 1i64;
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+func:read_hevc_vui = NIL(HeaderBits->:r, HevcSps->:s) never fails {
+    if (raw flag(r)) {
+        int64:n = raw u(r, 8i64);
+        if (n == 255i64) { s.aspect_x = raw u(r, 16i64); s.aspect_y = raw u(r, 16i64); } else { int64:a = raw aspect_of(n); s.aspect_x = a >> 16i64; s.aspect_y = a & 65535i64; }
+    }
+    if (raw flag(r)) { discard(raw flag(r)); }                  // overscan
+    if (raw flag(r)) {
+        discard(raw u(r, 3i64));
+        s.color.full_range = raw flag(r);
+        if (raw flag(r)) { s.color.primaries = raw u(r, 8i64); s.color.transfer = raw u(r, 8i64); s.color.matrix = raw u(r, 8i64); }
+    }
+    if (raw flag(r)) { discard(raw ue(r, 5i64)); discard(raw ue(r, 5i64)); }
+    discard(raw flag(r));
+    s.fields = raw flag(r);
+    discard(raw flag(r));
+    if (raw flag(r)) { discard(raw ue(r, 65535i64)); discard(raw ue(r, 65535i64)); discard(raw ue(r, 65535i64)); discard(raw ue(r, 65535i64)); }        // a window that players may leave alone
+    s.timing = raw flag(r);
+    if (s.timing) {
+        s.tick_units = raw u(r, 32i64);
+        s.tick_scale = raw u(r, 32i64);
+        if (raw flag(r)) { discard(raw ue(r, 4294967294i64)); }
+        if (raw flag(r)) { drop read_hrd(r, s.layers); }
+    }
+    s.limited = raw flag(r);
+    if (s.limited) {
+        discard(raw flag(r)); discard(raw flag(r)); discard(raw flag(r));
+        s.min_segments = raw ue(r, 4095i64);
+        discard(raw ue(r, 16i64)); discard(raw ue(r, 16i64)); discard(raw ue(r, 15i64)); discard(raw ue(r, 15i64));
+    }
+    pass NIL;
+};
+func:read_hevc_sps = HevcSps(HeaderBits->:r) never fails {
+    HevcSps:s = raw empty_sps();
+    s.vps = raw u(r, 4i64);
+    s.layers = 1i64 + (raw u(r, 3i64));
+    s.nesting = raw flag(r);
+    if (s.layers > 7i64) { pass s; }
+    s.profile = raw read_profile(r, s.layers);
+    s.id = raw ue(r, 15i64);
+    s.chroma = raw ue(r, 3i64);
+    s.separate_planes = raw flag_if(r, s.chroma == 3i64, false);
+    s.width = raw ue(r, LARGEST_SIDE);
+    s.height = raw ue(r, LARGEST_SIDE);
+    s.window = raw flag(r);
+    if (s.window) { s.crop_left = raw ue(r, LARGEST_SIDE); s.crop_right = raw ue(r, LARGEST_SIDE); s.crop_top = raw ue(r, LARGEST_SIDE); s.crop_bottom = raw ue(r, LARGEST_SIDE); }
+    // Of colours with half the size two pixels are one
+    if ((2i64 * (s.crop_left + s.crop_right) >= s.width) || (2i64 * (s.crop_top + s.crop_bottom) >= s.height)) { r.bad = true; }
+    s.depth_luma = 8i64 + (raw ue(r, 8i64));
+    s.depth_chroma = 8i64 + (raw ue(r, 8i64));
+    s.poc_bits = 4i64 + (raw ue(r, 12i64));
+    s.ordering = raw flag(r);
+    drop read_kept(r, s.layers, s.ordering, @s.kept);
+    s.min_block = 3i64 + (raw ue(r, 3i64));
+    s.block_steps = raw ue(r, 3i64);
+    s.min_transform = 2i64 + (raw ue(r, 3i64));
+    s.transform_steps = raw ue(r, 3i64);
+    s.depth_inter = raw ue(r, 4i64);
+    s.depth_intra = raw ue(r, 4i64);
+    if ((s.min_block + s.block_steps > 6i64) || (s.min_block + s.block_steps < 4i64) || (s.min_transform >= s.min_block) || (s.min_transform + s.transform_steps > 5i64) || (((s.width | s.height) & ((1i64 << s.min_block) - 1i64)) != 0i64)) { r.bad = true; }
+    s.scaling = raw flag(r);
+    if (s.scaling) { drop usual_lists(@s.lists); s.lists_there = raw flag(r); if (s.lists_there) { drop read_lists(r, @s.lists); } }
+    s.amp = raw flag(r);
+    s.sao = raw flag(r);
+    s.pcm = raw flag(r);
+    if (s.pcm) { s.pcm_luma = 1i64 + (raw u(r, 4i64)); s.pcm_chroma = 1i64 + (raw u(r, 4i64)); s.pcm_min = 3i64 + (raw ue(r, 2i64)); s.pcm_steps = raw ue(r, 2i64); s.pcm_unfiltered = raw flag(r); }
+    s.sets = raw ue(r, 64i64);
+    while (s.set.count < 65i64) decreases (65i64 - s.set.count) { drop list_push(@s.set, raw no_set()); }
+    int64:i = 0i64;
+    while ((i < s.sets) && (!r.bad)) decreases (s.sets - i) { discard(raw read_set(r, @s, i, false)); i = i + 1i64; }
+    s.long_terms = raw flag(r);
+    if (s.long_terms) {
+        s.long_count = raw ue(r, 32i64);
+        i = 0i64;
+        while (i < s.long_count) decreases (s.long_count - i) { s.long_lsb[i] = raw u(r, s.poc_bits); s.long_used = s.long_used | ((raw u(r, 1i64)) << i); i = i + 1i64; }
+    }
+    s.motion = raw flag(r);
+    s.smoothing = raw flag(r);
+    s.vui = raw flag(r);
+    if (s.vui) { drop read_hevc_vui(r, @s); }
+    if (raw flag(r)) {
+        bool:more = raw flag(r); discard(raw flag(r)); discard(raw flag(r)); bool:screen = raw flag(r); discard(raw u(r, 4i64));
+        s.foreign = more || screen;                            // what others add doesn't matter for this layer
+    }
+    s.good = !r.bad;
+    pass s;
+};
+func:read_hevc_pps = HevcPps(HeaderBits->:r) never fails {
+    HevcPps:p = raw empty_pps();
+    p.id = raw ue(r, 63i64);
+    p.sps = raw ue(r, 15i64);
+    p.dependent = raw flag(r);
+    p.output = raw flag(r);
+    p.extra = raw u(r, 3i64);
+    p.hiding = raw flag(r);
+    p.cabac_init = raw flag(r);
+    p.refs_0 = 1i64 + (raw ue(r, 14i64));
+    p.refs_1 = 1i64 + (raw ue(r, 14i64));
+    p.qp = raw se(r, -42i64, 25i64);
+    p.constrained_intra = raw flag(r);
+    p.transform_skip = raw flag(r);
+    p.qp_delta = raw flag(r);
+    if (p.qp_delta) { p.qp_depth = raw ue(r, 3i64); }
+    p.cb = raw se(r, -12i64, 12i64);
+    p.cr = raw se(r, -12i64, 12i64);
+    p.slice_chroma = raw flag(r);
+    p.weighted = raw flag(r);
+    p.weighted_b = raw flag(r);
+    p.bypass = raw flag(r);
+    p.tiles = raw flag(r);
+    p.wavefront = raw flag(r);
+    if (p.tiles) {
+        p.columns = 1i64 + (raw ue(r, 19i64));
+        p.rows = 1i64 + (raw ue(r, 21i64));
+        p.uniform = raw flag(r);
+        if (!p.uniform) {
+            int64:i = 0i64;
+            while (i < p.columns - 1i64) decreases (p.columns - i) { p.column[i] = 1i64 + (raw ue(r, 1023i64)); i = i + 1i64; }
+            i = 0i64;
+            while (i < p.rows - 1i64) decreases (p.rows - i) { p.row[i] = 1i64 + (raw ue(r, 1023i64)); i = i + 1i64; }
+        }
+        p.across_tiles = raw flag(r);
+    }
+    p.across_slices = raw flag(r);
+    p.deblocking = raw flag(r);
+    if (p.deblocking) {
+        p.deblocking_override = raw flag(r);
+        p.deblocking_off = raw flag(r);
+        if (!p.deblocking_off) { p.beta = raw se(r, -6i64, 6i64); p.tc = raw se(r, -6i64, 6i64); }
+    }
+    p.lists_there = raw flag(r);
+    if (p.lists_there) { drop usual_lists(@p.lists); drop read_lists(r, @p.lists); }
+    p.reorders = raw flag(r);
+    p.merge = 2i64 + (raw ue(r, 4i64));
+    p.slice_extension = raw flag(r);
+    p.extension = raw flag(r);
+    if (p.extension) {
+        bool:more = raw flag(r); discard(raw flag(r)); discard(raw flag(r)); bool:screen = raw flag(r); discard(raw u(r, 4i64));
+        p.foreign = more || screen;                            // what others add doesn't matter for this layer
+    }
+    p.good = !r.bad;
+    pass p;
+};
+// Why a stream with these parameters can't be decoded
+pub func:hevc_sps_status = VideoStatus(HevcSps->:s) never fails {
+    if (!s.good) { pass VideoStatus.Damaged; }
+    if (s.foreign || (s.chroma != 1i64) || (s.depth_luma != s.depth_chroma) || ((s.depth_luma != 8i64) && (s.depth_luma != 10i64))) { pass VideoStatus.Unsupported; }
+    pass VideoStatus.Ok;
+};
+
+// --- Pictures
+#[derive(Copy)]
+pub struct:HevcRef = { bool:used; bool:is_long; int64:poc; };
+pub fixed HevcRef:NO_HEVC_REF = HevcRef{ used: false, is_long: false, poc: 0i64 };
+#[derive(Copy)]
+pub struct:HevcPicture = {
+    bool:irap; bool:idr; bool:is_ref; bool:clears;      // `clears`: what is shown after it comes after everything before it
+    bool:unshown;                                        // it is decoded but never shown
+    bool:incomplete;                                    // a picture that it needs has never come, or was dropped
+    int64:type; int64:vps; int64:sps; int64:pps; int64:poc; int64:slot;
+    int64:set; int64:set_bits; int64:set_from;          // which set of the SPS says what is kept, or -1 when the slice has its own, how many bits that has, and how many pictures the set has that it was derived from
+    int64:before; int64:after; int64:long;              // how many there are in each list of Hevc.lists
+};
+fixed HevcPicture:NO_HEVC_PICTURE = HevcPicture{ irap: false, idr: false, is_ref: false, clears: false, unshown: false, incomplete: false, type: 0i64, vps: 0i64, sps: 0i64, pps: 0i64, poc: 0i64, slot: 0i64, set: -1i64, set_bits: 0i64, set_from: 0i64, before: 0i64,
+    after: 0i64, long: 0i64 };
+pub struct:Hevc = {
+    HeaderBits:bits; int64:length_bytes;
+    List<HevcVps>:vps; List<HevcSps>:sps; List<HevcPps>:pps;
+    int64:sets;                                 // rises when one of them changes
+    int64:last_poc;                             // of the last picture that all others may build on
+    bool:fresh;                                 // nothing came before, or the sequence has ended
+    bool:broken;                                // the last picture to begin with was one without those before it
+    HevcRef[17]:frames;                         // by slot
+    HevcPicture:now;
+    HevcRef[17]:refs;                           // the pictures that are there when it is decoded, by slot
+    int64[24]:lists;                            // the slots of those before it, after it, and those that are kept for long: 8 places for each, -1 where a picture is missing
+    List<int64>:slices;
+};
+pub func:hevc_open = Hevc(fixed uint8[]:about) never fails {
+    Hevc:h = Hevc{ bits: raw header_bits(), length_bytes: 4i64, vps: raw list_init::<HevcVps>(4i64), sps: raw list_init::<HevcSps>(4i64), pps: raw list_init::<HevcPps>(4i64), sets: 0i64, last_poc: 0i64, fresh: true, broken: false, frames: [], now: NO_HEVC_PICTURE,
+        refs: [], lists: [], slices: raw list_init::<int64>(4i64) };
+    int64:i = 0i64;
+    while (i < 17i64) decreases (17i64 - i) { h.frames[i] = NO_HEVC_REF; h.refs[i] = NO_HEVC_REF; i = i + 1i64; }
+    if (about.len < 23i64) { pass move(h); }
+    h.length_bytes = 1i64 + ((about[21i64] & 3u8) => int64);
+    int64:kinds = about[22i64] => int64;
+    int64:at = 23i64;
+    while (kinds > 0i64) decreases kinds {
+        kinds = kinds - 1i64;
+        if (at + 3i64 > about.len) { break; }
+        int64:n = ((about[at + 1i64] => int64) << 8i64) | (about[at + 2i64] => int64);
+        at = at + 3i64;
+        while (n > 0i64) decreases n {
+            NalAt:x = raw nal_at(about, at, 2i64);
+            if (x.from < 0i64) { pass move(h); }
+            drop hevc_set(@h, about[(x.from)...(x.stop)]);
+            at = x.stop;
+            n = n - 1i64;
+        }
+    }
+    pass move(h);
+};
+// After a jump to another place: pictures that come before the next one to begin with, but need some before it, can't be made
+pub func:hevc_again = NIL(Hevc->:h) never fails { h.fresh = true; pass NIL; };
+func:hevc_set = NIL(Hevc->:h, fixed uint8[]:nal) never fails {
+    if (nal.len < 3i64) { pass NIL; }
+    int64:type = ((nal[0i64] >> 1u8) & 63u8) => int64;
+    if ((type < 32i64) || (type > 34i64) || (((nal[0i64] & 1u8) != 0u8) || (nal[1i64] > 7u8))) { pass NIL; }
+    drop bits_of_nal(@h.bits, nal);
+    drop read_hevc_head(@h.bits);
+    pick (type) {
+        (32i64) { HevcVps:v = raw read_hevc_vps(@h.bits); if (!v.good) { pass NIL; } while (h.vps.count <= v.id) decreases (v.id - h.vps.count) { drop list_push(@h.vps, raw empty_vps()); } h.vps[v.id] = v; },
+        (33i64) { HevcSps:s = raw read_hevc_sps(@h.bits); if (!s.good) { pass NIL; } while (h.sps.count <= s.id) decreases (s.id - h.sps.count) { drop list_push(@h.sps, raw empty_sps()); } int64:k = s.id; h.sps[k] = move(s); },
+        (*) { HevcPps:p = raw read_hevc_pps(@h.bits); if (!p.good) { pass NIL; } while (h.pps.count <= p.id) decreases (p.id - h.pps.count) { drop list_push(@h.pps, raw empty_pps()); } int64:k = p.id; h.pps[k] = move(p); }
+    }
+    h.sets = h.sets + 1i64;
+    pass NIL;
+};
+func:read_hevc_head = NIL(HeaderBits->:r) never fails { discard(raw u(r, 1i64)); discard(raw u(r, 6i64)); discard(raw u(r, 6i64)); discard(raw u(r, 3i64)); pass NIL; };
+
+// Reads what is in a packet, and puts its slices behind each other into `out`, as a decoder wants them. What it has to be told is in h.now, h.refs, h.lists and h.slices.
+// Ok also when there is no picture, or one that can't be made because what it needs was never there: then there are no slices.
+pub func:hevc_picture = VideoStatus(Hevc->:h, fixed uint8[]:b, List<uint8>->:out) never fails {
+    drop list_clear(out);
+    drop list_clear(@h.slices);
+    bool:first = true;
+    bool:left_out = false;
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        NalAt:x = raw nal_at(b, at, h.length_bytes);
+        if (x.from < 0i64) { pass VideoStatus.Damaged; }
+        at = x.stop;
+        if (x.stop - x.from < 3i64) { if (x.stop - x.from == 2i64) { if (((b[x.from] >> 1u8) & 63u8) == 36u8) { h.fresh = true; } } continue; }
+        fixed uint8[]:nal = b[(x.from)...(x.stop)];
+        int64:type = ((nal[0i64] >> 1u8) & 63u8) => int64;
+        if (((nal[0i64] & 1u8) != 0u8) || (nal[1i64] > 7u8)) { continue; }            // another layer
+        if ((type >= 32i64) && (type <= 34i64)) { drop hevc_set(h, nal); continue; }
+        if ((type == 36i64) || (type == 37i64)) { h.fresh = true; continue; }
+        if (((type > 9i64) && (type < 16i64)) || (type > 21i64)) { continue; }
+        bool:begins = (nal[2i64] & 128u8) != 0u8;
+        if (begins) {
+            if (!first) { pass VideoStatus.Damaged; }
+            VideoStatus:q = raw begin_hevc(h, nal, type);
+            if (q != VideoStatus.Ok) { pass q; }
+            first = false;
+            left_out = h.broken && ((type == 8i64) || (type == 9i64));
+        }
+        else if (first || (type != h.now.type)) { pass VideoStatus.Damaged; }
+        if (left_out) { continue; }
+        if (h.slices.count >= 1024i64) { pass VideoStatus.TooLarge; }
+        drop list_push(@h.slices, raw add_nal(out, nal));
+    }
+    if ((!first) && (!left_out)) { h.frames[h.now.slot] = HevcRef{ used: true, is_long: false, poc: h.now.poc }; }
+    pass VideoStatus.Ok;
+};
+// The header of the first slice
+func:begin_hevc = VideoStatus(Hevc->:h, fixed uint8[]:nal, int64:type) never fails {
+    HeaderBits->:r = @h.bits;
+    drop bits_of_nal(r, nal);
+    drop read_hevc_head(r);
+    HevcPicture:p = NO_HEVC_PICTURE;
+    p.type = type;
+    p.irap = (type >= 16i64);
+    p.idr = ((type == 19i64) || (type == 20i64));
+    discard(raw flag(r));
+    if (p.irap) { discard(raw flag(r)); }
+    p.pps = raw ue(r, 63i64);
+    if (r.bad || (p.pps >= h.pps.count)) { pass VideoStatus.Damaged; }
+    HevcPps->:s = @h.pps[p.pps];
+    if ((!s.good) || (s.sps >= h.sps.count)) { pass VideoStatus.Damaged; }
+    p.sps = s.sps;
+    HevcSps->:q = @h.sps[p.sps];
+    VideoStatus:can = raw hevc_sps_status(q);
+    if (can != VideoStatus.Ok) { pass can; }
+    if (s.foreign) { pass VideoStatus.Unsupported; }
+    p.vps = q.vps;
+    if (s.extra > 0i64) { int64:i = 0i64; while (i < s.extra) decreases (s.extra - i) { discard(raw flag(r)); i = i + 1i64; } }
+    discard(raw ue(r, 2i64));
+    if (s.output) { p.unshown = !(raw flag(r)); }
+    if (p.irap && h.fresh) { p.clears = true; }
+    if ((type >= 16i64) && (type <= 20i64)) { p.clears = true; }
+    if (p.irap) { h.broken = p.clears; }
+    if (h.fresh && (!p.irap)) { p.incomplete = true; }
+    int64:size = 1i64 << q.poc_bits;
+    int64[32]:wanted = [];                      // order counts of pictures that are kept for long; whether only the low bits count; whether this picture needs it
+    int64:longs = 0i64;
+    int64:exact = 0i64;
+    int64:needed = 0i64;
+    if (!p.idr) {
+        int64:low = raw u(r, q.poc_bits);
+        int64:before = h.last_poc & (size - 1i64);
+        int64:high = h.last_poc - before;
+        if ((low < before) && (before - low >= (size >> 1i64))) { high = high + size; }
+        else if ((low > before) && (low - before > (size >> 1i64))) { high = high - size; }
+        p.poc = raw in_32(is (p.clears) : low : high + low);
+        if (!(raw flag(r))) {
+            int64:from = r.at;
+            if (!(raw read_set(r, q, q.sets, true))) { pass VideoStatus.Damaged; }
+            p.set_bits = r.at - from;
+            if (q.set[64i64].derived) { int64:k = raw between(q.sets - 1i64 - q.set[64i64].from, 0i64, 63i64); p.set_from = q.set[k].before + q.set[k].after; }
+        }
+        else {
+            p.set = is (q.sets > 1i64) : raw u(r, raw bits_for(q.sets)) : 0i64;
+            if (p.set >= q.sets) { pass VideoStatus.Damaged; }
+        }
+        if (q.long_terms) {
+            int64:of_sps = is (q.long_count > 0i64) : raw ue(r, q.long_count) : 0i64;
+            int64:all = of_sps + (raw ue(r, 16i64));
+            if (r.bad || (all > 16i64)) { pass VideoStatus.Damaged; }
+            int64:cycles = 0i64;
+            int64:i = 0i64;
+            while (i < all) decreases (all - i) {
+                int64:poc = 0i64;
+                int64:is_used = 0i64;
+                if (i < of_sps) {
+                    int64:k = is (q.long_count > 1i64) : raw u(r, raw bits_for(q.long_count)) : 0i64;
+                    if (k >= q.long_count) { pass VideoStatus.Damaged; }
+                    poc = q.long_lsb[k];
+                    is_used = (q.long_used >> k) & 1i64;
+                }
+                else { poc = raw u(r, q.poc_bits); is_used = raw u(r, 1i64); }
+                bool:whole = raw flag(r);
+                if ((i == 0i64) || (i == of_sps)) { cycles = 0i64; }
+                if (whole) { cycles = cycles + (raw ue(r, 4294967294i64)); poc = raw in_32(p.poc - ((raw between(cycles, 0i64, 268435456i64)) * size) - low + poc); exact = exact | (1i64 << i); }
+                wanted[i] = poc;
+                needed = needed | (is_used << i);
+                i = i + 1i64;
+            }
+            longs = all;
+        }
+    }
+    if (r.bad) { pass VideoStatus.Damaged; }
+    if (p.clears) { int64:i = 0i64; while (i < 17i64) decreases (17i64 - i) { h.frames[i] = NO_HEVC_REF; i = i + 1i64; } }
+    drop keep_hevc(h, q, @p, wanted, longs, exact, needed, size);
+    if (((p.before + p.after + p.long) > 8i64) || (p.before > 8i64)) { pass VideoStatus.Damaged; }
+    h.fresh = false;
+    // Pictures that others of their layer don't need, and those around the one to begin with, don't count
+    p.is_ref = !((type < 16i64) && ((type & 1i64) == 0i64));
+    if (((nal[1i64] & 7u8) == 1u8) && p.is_ref && ((type < 6i64) || (type > 9i64))) { h.last_poc = p.poc; }
+    int64:slot = 0i64;
+    while (slot < 16i64) decreases (16i64 - slot) { if (!(h.frames[slot].used)) { break; } slot = slot + 1i64; }
+    p.slot = slot;
+    h.now = p;
+    pass VideoStatus.Ok;
+};
+// Which pictures stay (clause 8.3.2)
+func:keep_hevc = NIL(Hevc->:h, HevcSps->:q, HevcPicture->:p, int64[32]:wanted, int64:longs, int64:exact, int64:needed, int64:size) never fails {
+    int64:i = 0i64;
+    while (i < 24i64) decreases (24i64 - i) { h.lists[i] = -1i64; i = i + 1i64; }
+    int64:keep = 0i64;
+    if (!p.idr) {
+        i = 0i64;
+        int64:as_long = 0i64;
+        while (i < longs) decreases (longs - i) {
+            int64:k = raw find_hevc(h, wanted[i], is (((exact >> i) & 1i64) != 0i64) : 0i64 : size, false);
+            bool:now = ((needed >> i) & 1i64) != 0i64;
+            if (k >= 0i64) { keep = keep | (1i64 << k); as_long = as_long | (1i64 << k); }
+            if (now) { if (p.long < 8i64) { h.lists[16i64 + p.long] = k; } p.long = p.long + 1i64; if (k < 0i64) { p.incomplete = true; } }
+            i = i + 1i64;
+        }
+        HevcSet->:s = @q.set[is (p.set < 0i64) : 64i64 : p.set];
+        i = 0i64;
+        while (i < s.before + s.after) decreases (s.before + s.after - i) {
+            int64:k = raw find_hevc(h, p.poc + s.delta[i], 0i64, true);
+            if (k >= 0i64) { if (((as_long >> k) & 1i64) != 0i64) { k = -1i64; } else { keep = keep | (1i64 << k); } }
+            if (((s.used >> i) & 1i64) != 0i64) {
+                if (k < 0i64) { p.incomplete = true; }
+                if (i < s.before) { if (p.before < 8i64) { h.lists[p.before] = k; } p.before = p.before + 1i64; }
+                else { if (p.after < 8i64) { h.lists[8i64 + p.after] = k; } p.after = p.after + 1i64; }
+            }
+            i = i + 1i64;
+        }
+        i = 0i64;
+        while (i < 17i64) decreases (17i64 - i) { if (((as_long >> i) & 1i64) != 0i64) { HevcRef:f = h.frames[i]; f.is_long = true; h.frames[i] = f; } i = i + 1i64; }
+    }
+    i = 0i64;
+    while (i < 17i64) decreases (17i64 - i) { if (((keep >> i) & 1i64) == 0i64) { h.frames[i] = NO_HEVC_REF; } h.refs[i] = h.frames[i]; i = i + 1i64; }
+    // There are 16 at most beside the one that is decoded: more are of a stream that is damaged
+    if (keep == 131071i64) { h.frames[16i64] = NO_HEVC_REF; h.refs[16i64] = NO_HEVC_REF; p.incomplete = true; }
+    pass NIL;
+};
+// The slot of the picture with an order count, or with its lowest bits when `size` isn't 0. `short`: only one that isn't kept for long already
+func:find_hevc = int64(Hevc->:h, int64:poc, int64:size, bool:short) never fails {
+    int64:i = 0i64;
+    while (i < 17i64) decreases (17i64 - i) {
+        HevcRef:f = h.frames[i];
+        if (f.used && (!(short && f.is_long)) && ((is (size > 0i64) : f.poc & (size - 1i64) : f.poc) == poc)) { pass i; }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+// How many pictures may be decoded before one that is shown first
+pub func:hevc_reorder = int64(HevcSps->:s) never fails { pass s.kept.reorder[s.layers - 1i64]; };

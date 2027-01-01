@@ -1,0 +1,583 @@
+mod:h264;
+
+// H.264 (ITU-T H.264) up to the slices themselves: parameter sets, slice headers, and which pictures are referred to. A decode queue of the graphics hardware makes pictures of slices, but it has no memory of its own:
+// it wants to be told all of this for each picture. So nothing gets there that wasn't understood here.
+//
+// Profiles Baseline, Main and High with 8 bits and whole frames. What is interlaced is refused, and so are slice groups.
+use "../contracts/video_types.npk".*;
+use "./header_bits.npk".*;
+
+pub struct:H264Sps = {
+    bool:good; int64:id;
+    int64:profile; int64:constraints; int64:level;
+    int64:chroma; int64:depth_luma; int64:depth_chroma; bool:separate_planes; bool:bypass;
+    int64:lists_present; int64:lists_usual;     // a bit for each of 12 scaling lists: it is there; it is the usual one
+    List<int64>:lists;                          // 6 of 16 numbers and 6 of 64, in the order of a zigzag; empty when it has none
+    bool:scaling;
+    int64:frame_num_bits; int64:poc_type; int64:poc_bits; bool:delta_zero; int64:offset_non_ref; int64:offset_bottom; int64:cycle; List<int64>:offsets;
+    int64:max_refs; bool:gaps; int64:mbs_wide; int64:mbs_high; bool:frames_only; bool:adaptive_fields; bool:direct_8x8;
+    int64:crop_left; int64:crop_right; int64:crop_top; int64:crop_bottom;
+    bool:vui; int64:aspect_x; int64:aspect_y; ColorInfo:color; int64:tick_units; int64:tick_scale; bool:steady_rate; int64:reorder; int64:buffering;       // the last two are -1 when nobody says it
+};
+pub struct:H264Pps = {
+    bool:good; bool:grouped; int64:id; int64:sps;          // `grouped`: with slice groups, which nobody makes
+    bool:cabac; bool:bottom_poc; int64:refs_0; int64:refs_1; bool:weighted; int64:weighted_b; int64:qp; int64:qs; int64:chroma_qp; int64:chroma_qp_2;
+    bool:deblocking; bool:constrained_intra; bool:redundant; bool:transform_8x8;
+    bool:scaling; int64:lists_present; int64:lists_usual; List<int64>:lists;
+};
+func:empty_sps = H264Sps() never fails {
+    pass H264Sps{ good: false, id: 0i64, profile: 0i64, constraints: 0i64, level: 0i64, chroma: 1i64, depth_luma: 8i64, depth_chroma: 8i64, separate_planes: false, bypass: false, lists_present: 0i64, lists_usual: 0i64, lists: raw list_init::<int64>(1i64), scaling: false,
+        frame_num_bits: 4i64, poc_type: 0i64, poc_bits: 4i64, delta_zero: false, offset_non_ref: 0i64, offset_bottom: 0i64, cycle: 0i64, offsets: raw list_init::<int64>(1i64), max_refs: 0i64, gaps: false, mbs_wide: 0i64, mbs_high: 0i64, frames_only: true,
+        adaptive_fields: false, direct_8x8: false, crop_left: 0i64, crop_right: 0i64, crop_top: 0i64, crop_bottom: 0i64, vui: false, aspect_x: 1i64, aspect_y: 1i64, color: NO_COLOR_INFO, tick_units: 0i64, tick_scale: 0i64,
+        steady_rate: false, reorder: -1i64, buffering: -1i64 };
+};
+func:empty_pps = H264Pps() never fails {
+    pass H264Pps{ good: false, grouped: false, id: 0i64, sps: 0i64, cabac: false, bottom_poc: false, refs_0: 1i64, refs_1: 1i64, weighted: false, weighted_b: 0i64, qp: 0i64, qs: 0i64, chroma_qp: 0i64, chroma_qp_2: 0i64, deblocking: false,
+        constrained_intra: false, redundant: false, transform_8x8: false, scaling: false, lists_present: 0i64, lists_usual: 0i64, lists: raw list_init::<int64>(1i64) };
+};
+// Scaling list i of `lists`. Each number is said as the difference to the one before; 0 says that the rest is as the last one, and at the very beginning that it is the usual list
+func:read_scaling = NIL(HeaderBits->:r, int64[]:list, int64->:usual, int64:bit) never fails {
+    int64:last = 8i64;
+    int64:next = 8i64;
+    int64:k = 0i64;
+    while (k < list.len) decreases (list.len - k) {
+        if (next != 0i64) {
+            next = (last + (raw se(r, -128i64, 127i64)) + 256i64) & 255i64;
+            if ((k == 0i64) && (next == 0i64)) { <-usual = (<-usual) | bit; }
+        }
+        list[k] = is (next == 0i64) : last : next;
+        last = list[k];
+        k = k + 1i64;
+    }
+    pass NIL;
+};
+func:read_all_scaling = NIL(HeaderBits->:r, int64:count, List<int64>->:lists, int64->:there, int64->:usual) never fails {
+    drop make_zeros(lists, 480i64);
+    int64:i = 0i64;
+    while (i < count) decreases (count - i) {
+        if (raw flag(r)) {
+            <-there = (<-there) | (1i64 << i);
+            int64:from = is (i < 6i64) : 16i64 * i : 96i64 + (64i64 * (i - 6i64));
+            drop read_scaling(r, (<-lists)[from...(from + (is (i < 6i64) : 16i64 : 64i64))], usual, 1i64 << i);
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};
+// The bits behind the first byte of the NAL unit
+pub func:read_h264_sps = H264Sps(HeaderBits->:r) never fails {
+    H264Sps:s = raw empty_sps();
+    s.profile = raw u(r, 8i64);
+    int64:i = 0i64;
+    while (i < 6i64) decreases (6i64 - i) { s.constraints = (s.constraints << 1i64) | (raw u(r, 1i64)); i = i + 1i64; }
+    discard(raw u(r, 2i64));
+    s.level = raw u(r, 8i64);
+    s.id = raw ue(r, 31i64);
+    if ((s.profile == 100i64) || (s.profile == 110i64) || (s.profile == 122i64) || (s.profile == 244i64) || (s.profile == 44i64) || (s.profile == 83i64) || (s.profile == 86i64) || (s.profile == 118i64) || (s.profile == 128i64) ||
+        (s.profile == 138i64) || (s.profile == 139i64) || (s.profile == 134i64) || (s.profile == 135i64)) {
+        s.chroma = raw ue(r, 3i64);
+        s.separate_planes = raw flag_if(r, s.chroma == 3i64, false);
+        s.depth_luma = 8i64 + (raw ue(r, 6i64));
+        s.depth_chroma = 8i64 + (raw ue(r, 6i64));
+        s.bypass = raw flag(r);
+        s.scaling = raw flag(r);
+        if (s.scaling) { drop read_all_scaling(r, is (s.chroma == 3i64) : 12i64 : 8i64, @s.lists, @s.lists_present, @s.lists_usual); }
+    }
+    s.frame_num_bits = 4i64 + (raw ue(r, 12i64));
+    s.poc_type = raw ue(r, 2i64);
+    if (s.poc_type == 0i64) { s.poc_bits = 4i64 + (raw ue(r, 12i64)); }
+    if (s.poc_type == 1i64) {
+        s.delta_zero = raw flag(r);
+        s.offset_non_ref = raw se(r, -2147483647i64, 2147483647i64);
+        s.offset_bottom = raw se(r, -2147483647i64, 2147483647i64);
+        s.cycle = raw ue(r, 255i64);
+        i = 0i64;
+        drop make_zeros(@s.offsets, s.cycle);
+        while (i < s.cycle) decreases (s.cycle - i) { s.offsets[i] = raw se(r, -2147483647i64, 2147483647i64); i = i + 1i64; }
+    }
+    s.max_refs = raw ue(r, 16i64);
+    s.gaps = raw flag(r);
+    s.mbs_wide = 1i64 + (raw ue(r, (LARGEST_SIDE >> 4i64) - 1i64));
+    s.mbs_high = 1i64 + (raw ue(r, (LARGEST_SIDE >> 4i64) - 1i64));
+    s.frames_only = raw flag(r);
+    s.adaptive_fields = raw flag_if(r, !s.frames_only, false);
+    s.direct_8x8 = raw flag(r);
+    if (raw flag(r)) { s.crop_left = raw ue(r, 65535i64); s.crop_right = raw ue(r, 65535i64); s.crop_top = raw ue(r, 65535i64); s.crop_bottom = raw ue(r, 65535i64); }
+    // Of colours with half the size two pixels are one
+    if (((2i64 * (s.crop_left + s.crop_right)) >= 16i64 * s.mbs_wide) || ((2i64 * (s.crop_top + s.crop_bottom)) >= 16i64 * s.mbs_high)) { r.bad = true; }
+    s.vui = raw flag(r);
+    if (s.vui) { drop read_h264_vui(r, @s); }
+    s.good = !r.bad;
+    pass s;
+};
+func:read_h264_vui = NIL(HeaderBits->:r, H264Sps->:s) never fails {
+    if (raw flag(r)) {
+        int64:n = raw u(r, 8i64);
+        if (n == 255i64) { s.aspect_x = raw u(r, 16i64); s.aspect_y = raw u(r, 16i64); } else { int64:a = raw aspect_of(n); s.aspect_x = a >> 16i64; s.aspect_y = a & 65535i64; }
+    }
+    if (raw flag(r)) { discard(raw flag(r)); }                  // overscan
+    if (raw flag(r)) {
+        discard(raw u(r, 3i64));
+        s.color.full_range = raw flag(r);
+        if (raw flag(r)) { s.color.primaries = raw u(r, 8i64); s.color.transfer = raw u(r, 8i64); s.color.matrix = raw u(r, 8i64); }
+    }
+    if (raw flag(r)) { discard(raw ue(r, 5i64)); discard(raw ue(r, 5i64)); }
+    if (raw flag(r)) { s.tick_units = raw u(r, 32i64); s.tick_scale = raw u(r, 32i64); s.steady_rate = raw flag(r); }
+    bool:nal = raw flag(r);
+    if (nal) { drop skip_hrd(r); }
+    bool:vcl = raw flag(r);
+    if (vcl) { drop skip_hrd(r); }
+    if (nal || vcl) { discard(raw flag(r)); }
+    discard(raw flag(r));
+    if (raw flag(r)) {
+        discard(raw flag(r)); discard(raw ue(r, 16i64)); discard(raw ue(r, 16i64)); discard(raw ue(r, 32i64)); discard(raw ue(r, 32i64));
+        s.reorder = raw ue(r, 16i64);
+        s.buffering = raw ue(r, 16i64);
+    }
+    pass NIL;
+};
+func:skip_hrd = NIL(HeaderBits->:r) never fails {
+    int64:n = 1i64 + (raw ue(r, 31i64));
+    discard(raw u(r, 4i64)); discard(raw u(r, 4i64));
+    while (n > 0i64) decreases n { discard(raw ue(r, 4294967294i64)); discard(raw ue(r, 4294967294i64)); discard(raw flag(r)); n = n - 1i64; }
+    discard(raw u(r, 5i64)); discard(raw u(r, 5i64)); discard(raw u(r, 5i64)); discard(raw u(r, 5i64));
+    pass NIL;
+};
+// Why a stream with these parameters can't be decoded
+pub func:h264_sps_status = VideoStatus(H264Sps->:s) never fails {
+    if (!s.good) { pass VideoStatus.Damaged; }
+    bool:known = ((s.profile == 66i64) || (s.profile == 77i64) || (s.profile == 88i64) || (s.profile == 100i64));
+    if ((!known) || (s.profile == 88i64) || (!s.frames_only) || (s.chroma != 1i64) || (s.depth_luma != 8i64) || (s.depth_chroma != 8i64)) { pass VideoStatus.Unsupported; }
+    pass VideoStatus.Ok;
+};
+
+pub struct:H264 = {
+    HeaderBits:bits;
+    int64:length_bytes;                         // of the length in front of each NAL unit
+    List<H264Sps>:sps; List<H264Pps>:pps;       // 32 and 256 of them
+    int64:sets;                                 // rises when one of them changes
+    int64:active;                               // the SPS that is used, or -1
+    // What the last pictures leave behind: clauses 8.2.1 and 8.2.5
+    int64:last_ref_num; int64:last_num; int64:last_offset; int64:last_msb; int64:last_lsb; bool:last_cleared;
+    FrameRef[17]:frames;                        // by slot
+    bool:started;                               // a picture that needs no other has come
+    bool:fresh;                                 // a jump to another place: until a picture comes that needs no other
+    bool:open;                                  // that one wasn't an IDR picture, so that others are still spoken of that came before it
+    H264Picture:now;
+    FrameRef[17]:refs;                          // the pictures that it may look at, by slot
+    List<int64>:slices;                         // where each slice begins, with its start code, in what h264_picture has put together
+    H264Slice:head;
+};
+#[derive(Copy)]
+pub struct:FrameRef = { bool:used; bool:is_long; int64:num; int64:wrap; int64:index; int64:top; int64:bottom; bool:missing; };        // `num` is frame_num, or the number of one that is kept for long; `missing` was never there
+pub fixed FrameRef:NO_REF = FrameRef{ used: false, is_long: false, num: 0i64, wrap: 0i64, index: 0i64, top: 0i64, bottom: 0i64, missing: false };
+// A picture, and what its decoder has to know
+#[derive(Copy)]
+pub struct:H264Picture = {
+    bool:idr; bool:is_ref; bool:intra; bool:clears;     // `clears`: an IDR picture, or one that says that all others are forgotten. What is shown after it comes after everything before it
+    int64:sps; int64:pps; int64:frame_num; int64:idr_id; int64:top; int64:bottom;
+    int64:slot;                                 // where the picture itself goes
+    bool:incomplete;                            // one of them has never come, or was dropped
+};
+struct:H264Slice = {
+    bool:good; int64:type; int64:pps; int64:frame_num; int64:idr_id; int64:poc_lsb; int64:delta_bottom; int64:delta_0; int64:delta_1; int64:redundant; int64:refs_0; int64:refs_1;
+    bool:no_output; bool:make_long; bool:adaptive; int64:marks; int64[198]:mark;        // the operations that change which pictures are kept: three numbers for each
+    int64:lists; int64[132]:list;               // how the lists of pictures are put in another order: two numbers for each
+};
+func:no_slice = H264Slice() never fails {
+    pass H264Slice{ good: false, type: 0i64, pps: 0i64, frame_num: 0i64, idr_id: 0i64, poc_lsb: 0i64, delta_bottom: 0i64, delta_0: 0i64, delta_1: 0i64, redundant: 0i64, refs_0: 1i64, refs_1: 1i64, no_output: false, make_long: false,
+        adaptive: false, marks: 0i64, mark: [], lists: 0i64, list: [] };
+};
+func:no_picture = H264Picture() pure never fails {
+    pass H264Picture{ idr: false, is_ref: false, intra: true, clears: false, sps: 0i64, pps: 0i64, frame_num: 0i64, idr_id: 0i64, top: 0i64, bottom: 0i64, slot: 0i64, incomplete: false };
+};
+// From avcC, or with nothing when the parameters come with the pictures
+pub func:h264_open = H264(fixed uint8[]:about) never fails {
+    H264:h = H264{ bits: raw header_bits(), length_bytes: 4i64, sps: raw list_init::<H264Sps>(32i64), pps: raw list_init::<H264Pps>(32i64), sets: 0i64, active: -1i64, last_ref_num: 0i64, last_num: 0i64, last_offset: 0i64, last_msb: 0i64,
+        last_lsb: 0i64, last_cleared: false, frames: [], started: false, fresh: false, open: false, now: raw no_picture(), refs: [], slices: raw list_init::<int64>(4i64), head: raw no_slice() };
+    int64:i = 0i64;
+    while (i < 17i64) decreases (17i64 - i) { h.frames[i] = NO_REF; h.refs[i] = NO_REF; i = i + 1i64; }
+    if (about.len < 7i64) { pass move(h); }
+    h.length_bytes = 1i64 + ((about[4i64] & 3u8) => int64);
+    int64:at = 6i64;
+    int64:n = (about[5i64] & 31u8) => int64;
+    int64:rounds = 0i64;
+    while (rounds < 2i64) decreases (2i64 - rounds) {
+        while (n > 0i64) decreases n {
+            NalAt:x = raw nal_at(about, at, 2i64);
+            if (x.from < 0i64) { pass move(h); }
+            drop h264_set(@h, about[(x.from)...(x.stop)]);
+            at = x.stop;
+            n = n - 1i64;
+        }
+        if (at >= about.len) { pass move(h); }
+        n = about[at] => int64;
+        at = at + 1i64;
+        rounds = rounds + 1i64;
+    }
+    pass move(h);
+};
+// After a jump to another place: pictures don't count any more that came before. It may also be a picture to begin with that isn't an IDR picture, when it needs no other; those that come after it and do need one from before are `incomplete`
+pub func:h264_again = NIL(H264->:h) never fails { drop forget_all(h); h.started = false; h.fresh = true; pass NIL; };
+// A parameter set, if it is one. One that is damaged leaves the one before as it was
+func:h264_set = NIL(H264->:h, fixed uint8[]:nal) never fails {
+    if (nal.len < 2i64) { pass NIL; }
+    int64:type = (nal[0i64] & 31u8) => int64;
+    if ((type != 7i64) && (type != 8i64)) { pass NIL; }
+    drop bits_of_nal(@h.bits, nal);
+    discard(raw read_nal_head(@h.bits));
+    if (type == 7i64) {
+        H264Sps:s = raw read_h264_sps(@h.bits);
+        if (!s.good) { pass NIL; }
+        while (h.sps.count <= s.id) decreases (s.id - h.sps.count) { drop list_push(@h.sps, raw empty_sps()); }
+        int64:k = s.id;
+        h.sps[k] = move(s);
+    }
+    else {
+        H264Pps:p = raw read_h264_pps(h);
+        if ((!p.good) && (!p.grouped)) { pass NIL; }
+        while (h.pps.count <= p.id) decreases (p.id - h.pps.count) { drop list_push(@h.pps, raw empty_pps()); }
+        int64:k = p.id;
+        h.pps[k] = move(p);
+    }
+    h.sets = h.sets + 1i64;
+    pass NIL;
+};
+func:read_nal_head = int64(HeaderBits->:r) never fails { discard(raw u(r, 1i64)); int64:ref = raw u(r, 2i64); pass (ref << 5i64) | (raw u(r, 5i64)); };
+func:read_h264_pps = H264Pps(H264->:h) never fails {
+    HeaderBits->:r = @h.bits;
+    H264Pps:p = raw empty_pps();
+    p.id = raw ue(r, 255i64);
+    p.sps = raw ue(r, 31i64);
+    if (p.sps >= h.sps.count) { pass p; }
+    p.cabac = raw flag(r);
+    p.bottom_poc = raw flag(r);
+    if ((raw ue(r, 7i64)) != 0i64) { p.grouped = true; pass p; }
+    p.refs_0 = 1i64 + (raw ue(r, 31i64));
+    p.refs_1 = 1i64 + (raw ue(r, 31i64));
+    p.weighted = raw flag(r);
+    p.weighted_b = raw u(r, 2i64);
+    p.qp = raw se(r, -62i64, 25i64);
+    p.qs = raw se(r, -26i64, 25i64);
+    p.chroma_qp = raw se(r, -12i64, 12i64);
+    p.chroma_qp_2 = p.chroma_qp;
+    p.deblocking = raw flag(r);
+    p.constrained_intra = raw flag(r);
+    p.redundant = raw flag(r);
+    if (raw more_data(r)) {
+        p.transform_8x8 = raw flag(r);
+        p.scaling = raw flag(r);
+        int64:eights = is (!p.transform_8x8) : 0i64 : (is ((h.sps[p.sps]).chroma == 3i64) : 6i64 : 2i64);
+        if (p.scaling) { drop read_all_scaling(r, 6i64 + eights, @p.lists, @p.lists_present, @p.lists_usual); }
+        p.chroma_qp_2 = raw se(r, -12i64, 12i64);
+    }
+    p.good = !r.bad;
+    pass p;
+};
+
+// --- Slices
+func:read_h264_slice = H264Slice(H264->:h, int64:type, int64:ref) never fails {
+    HeaderBits->:r = @h.bits;
+    H264Slice:s = raw no_slice();
+    discard(raw ue(r, 262143i64));                              // the first macroblock
+    s.type = (raw ue(r, 9i64)) % 5i64;
+    s.pps = raw ue(r, 255i64);
+    if (r.bad || (s.pps >= h.pps.count)) { pass s; }
+    H264Pps->:p = @h.pps[s.pps];
+    if (!p.good) { pass s; }
+    H264Sps->:q = @h.sps[p.sps];
+    if ((raw h264_sps_status(q)) != VideoStatus.Ok) { pass s; }
+    bool:idr = (type == 5i64);
+    s.frame_num = raw u(r, q.frame_num_bits);
+    if (idr) { s.idr_id = raw ue(r, 65535i64); }
+    if (q.poc_type == 0i64) { s.poc_lsb = raw u(r, q.poc_bits); if (p.bottom_poc) { s.delta_bottom = raw se(r, -2147483647i64, 2147483647i64); } }
+    if ((q.poc_type == 1i64) && (!q.delta_zero)) { s.delta_0 = raw se(r, -2147483647i64, 2147483647i64); if (p.bottom_poc) { s.delta_1 = raw se(r, -2147483647i64, 2147483647i64); } }
+    if (p.redundant) { s.redundant = raw ue(r, 127i64); }
+    bool:is_b = (s.type == 1i64);
+    bool:is_i = ((s.type == 2i64) || (s.type == 4i64));
+    if (is_b) { discard(raw flag(r)); }
+    s.refs_0 = is (is_i) : 0i64 : p.refs_0;
+    s.refs_1 = is (is_b) : p.refs_1 : 0i64;
+    if (!is_i) { if (raw flag(r)) { s.refs_0 = 1i64 + (raw ue(r, 31i64)); if (is_b) { s.refs_1 = 1i64 + (raw ue(r, 31i64)); } } }
+    if ((s.refs_0 > 16i64) || (s.refs_1 > 16i64)) { pass s; }
+    int64:list = 0i64;
+    while (list < (is (is_i) : 0i64 : (is (is_b) : 2i64 : 1i64))) decreases (2i64 - list) {
+        if (raw flag(r)) {
+            int64:n = 0i64;
+            while (n <= 33i64) decreases (34i64 - n) {
+                int64:how = raw ue(r, 3i64);
+                if ((how == 3i64) || r.bad) { break; }
+                if (n == 33i64) { pass s; }
+                int64:v = raw ue(r, 4294967294i64);
+                s.list[2i64 * s.lists] = how;
+                s.list[(2i64 * s.lists) + 1i64] = v;
+                s.lists = s.lists + 1i64;
+                n = n + 1i64;
+            }
+        }
+        list = list + 1i64;
+    }
+    if ((p.weighted && ((s.type == 0i64) || (s.type == 3i64))) || ((p.weighted_b == 1i64) && is_b)) {
+        discard(raw ue(r, 7i64));
+        discard(raw ue(r, 7i64));
+        int64:k = 0i64;
+        while (k < s.refs_0 + s.refs_1) decreases (s.refs_0 + s.refs_1 - k) {
+            if (raw flag(r)) { discard(raw se(r, -128i64, 127i64)); discard(raw se(r, -128i64, 127i64)); }
+            if (raw flag(r)) { int64:c = 0i64; while (c < 4i64) decreases (4i64 - c) { discard(raw se(r, -128i64, 127i64)); c = c + 1i64; } }
+            k = k + 1i64;
+        }
+    }
+    if (ref != 0i64) {
+        if (idr) { s.no_output = raw flag(r); s.make_long = raw flag(r); }
+        else {
+            s.adaptive = raw flag(r);
+            while (s.adaptive && (!r.bad)) decreases (66i64 - s.marks) {
+                int64:what = raw ue(r, 6i64);
+                if (what == 0i64) { break; }
+                if (s.marks >= 66i64) { pass s; }
+                s.mark[3i64 * s.marks] = what;
+                if ((what == 1i64) || (what == 3i64)) { s.mark[(3i64 * s.marks) + 1i64] = raw ue(r, 65535i64); }
+                if (what == 2i64) { s.mark[(3i64 * s.marks) + 1i64] = raw ue(r, 15i64); }
+                if ((what == 3i64) || (what == 6i64)) { s.mark[(3i64 * s.marks) + 2i64] = raw ue(r, 15i64); }
+                if (what == 4i64) { s.mark[(3i64 * s.marks) + 2i64] = raw ue(r, 16i64); }
+                s.marks = s.marks + 1i64;
+            }
+        }
+    }
+    s.good = !r.bad;
+    pass s;
+};
+
+// --- Which pictures are kept (clause 8.2.5)
+func:forget_all = NIL(H264->:h) never fails { int64:i = 0i64; while (i < 17i64) decreases (17i64 - i) { h.frames[i] = NO_REF; i = i + 1i64; } pass NIL; };
+// The oldest one goes when there are as many as there may be
+func:slide = NIL(H264->:h, int64:most_refs, int64:frame_num, int64:modulus) never fails {
+    int64:count = 0i64;
+    int64:oldest = -1i64;
+    int64:lowest = 0i64;
+    int64:i = 0i64;
+    while (i < 17i64) decreases (17i64 - i) {
+        FrameRef:f = h.frames[i];
+        if (f.used) {
+            count = count + 1i64;
+            if (!f.is_long) { int64:w = is (f.num > frame_num) : f.num - modulus : f.num; if ((oldest < 0i64) || (w < lowest)) { oldest = i; lowest = w; } }
+        }
+        i = i + 1i64;
+    }
+    if ((count >= (raw most(most_refs, 1i64))) && (oldest >= 0i64)) { h.frames[oldest] = NO_REF; }
+    pass NIL;
+};
+func:free_slot = int64(H264->:h) never fails {
+    int64:i = 0i64;
+    while (i < 17i64) decreases (17i64 - i) { if (!(h.frames[i].used)) { pass i; } i = i + 1i64; }
+    // There are only 16 that can be used: one that is damaged has kept more. The first one has to go
+    h.frames[0i64] = NO_REF;
+    pass 0i64;
+};
+func:forget_long = NIL(H264->:h, int64:index) never fails {
+    int64:i = 0i64;
+    while (i < 17i64) decreases (17i64 - i) { if (h.frames[i].used && h.frames[i].is_long && (h.frames[i].index == index)) { h.frames[i] = NO_REF; } i = i + 1i64; }
+    pass NIL;
+};
+func:short_ref = int64(H264->:h, int64:num) never fails {
+    int64:i = 0i64;
+    while (i < 17i64) decreases (17i64 - i) { if (h.frames[i].used && (!h.frames[i].is_long) && (h.frames[i].num == num)) { pass i; } i = i + 1i64; }
+    pass -1i64;
+};
+// Whether every picture exists that the first slice puts at the front of its lists
+func:lists_exist = bool(H264->:h, H264Slice->:s, int64:modulus) never fails {
+    int64:before = s.frame_num;
+    int64:i = 0i64;
+    while (i < s.lists) decreases (s.lists - i) {
+        int64:how = s.list[2i64 * i];
+        int64:v = s.list[(2i64 * i) + 1i64];
+        i = i + 1i64;
+        if (how == 2i64) {
+            bool:found = false;
+            int64:k = 0i64;
+            while (k < 17i64) decreases (17i64 - k) { if (h.frames[k].used && h.frames[k].is_long && (h.frames[k].index == v)) { found = true; } k = k + 1i64; }
+            if (!found) { pass false; }
+            continue;
+        }
+        before = raw floor_rest(is (how == 0i64) : before - v - 1i64 : before + v + 1i64, modulus);
+        int64:k = raw short_ref(h, before);
+        if (k < 0i64) { pass false; }
+        if (h.frames[k].missing) { pass false; }
+    }
+    pass true;
+};
+
+// --- A picture: one packet
+// Reads what is in a packet and puts its slices behind each other into `out`, as a decoder wants them. What it has to be told is in h.now and h.slices. Ok also when the packet has no picture: then there are no slices.
+pub func:h264_picture = VideoStatus(H264->:h, fixed uint8[]:b, List<uint8>->:out) never fails {
+    drop list_clear(out);
+    drop list_clear(@h.slices);
+    bool:first = true;
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        NalAt:x = raw nal_at(b, at, h.length_bytes);
+        if (x.from < 0i64) { pass VideoStatus.Damaged; }
+        at = x.stop;
+        if (x.stop == x.from) { continue; }
+        fixed uint8[]:nal = b[(x.from)...(x.stop)];
+        int64:type = (nal[0i64] & 31u8) => int64;
+        if ((type == 7i64) || (type == 8i64)) { drop h264_set(h, nal); continue; }
+        if ((type == 2i64) || (type == 3i64) || (type == 4i64)) { pass VideoStatus.Unsupported; }               // slices in partitions
+        if ((type != 1i64) && (type != 5i64)) { continue; }
+        int64:ref = ((nal[0i64] >> 5u8) & 3u8) => int64;
+        drop bits_of_nal(@h.bits, nal);
+        discard(raw read_nal_head(@h.bits));
+        H264Slice:s = raw read_h264_slice(h, type, ref);
+        if (!s.good) { pass (raw why_not(h, s.pps)); }
+        if (s.redundant > 0i64) { continue; }
+        if (first) {
+            VideoStatus:q = raw begin_picture(h, @s, type == 5i64, ref != 0i64);
+            if (q != VideoStatus.Ok) { pass q; }
+            h.head = s;
+            first = false;
+        }
+        else if ((s.frame_num != h.head.frame_num) || ((h.pps[s.pps]).sps != h.now.sps) || ((type == 5i64) != h.now.idr) || ((ref != 0i64) != h.now.is_ref)) { pass VideoStatus.Damaged; }
+        if ((s.type != 2i64) && (s.type != 4i64)) { h.now.intra = false; }
+        if (h.slices.count >= 1024i64) { pass VideoStatus.TooLarge; }
+        drop list_push(@h.slices, raw add_nal(out, nal));
+    }
+    if (!first) { drop keep_picture(h); }
+    pass VideoStatus.Ok;
+};
+func:why_not = VideoStatus(H264->:h, int64:pps) never fails {
+    if (pps >= h.pps.count) { pass VideoStatus.Damaged; }
+    if ((h.pps[pps]).grouped) { pass VideoStatus.Unsupported; }
+    int64:k = (h.pps[pps]).sps;
+    if (k >= h.sps.count) { pass VideoStatus.Damaged; }
+    VideoStatus:s = raw h264_sps_status(@h.sps[k]);
+    pass is (s == VideoStatus.Ok) : VideoStatus.Damaged : s;
+};
+func:begin_picture = VideoStatus(H264->:h, H264Slice->:s, bool:idr, bool:is_ref) never fails {
+    H264Picture:p = raw no_picture();
+    p.idr = idr; p.is_ref = is_ref; p.pps = s.pps; p.sps = (h.pps[s.pps]).sps; p.frame_num = s.frame_num; p.idr_id = s.idr_id;
+    H264Sps->:q = @h.sps[p.sps];
+    int64:modulus = 1i64 << q.frame_num_bits;
+    if (h.fresh && (!idr) && ((s.type == 2i64) || (s.type == 4i64))) { h.started = true; h.fresh = false; h.open = true; h.last_ref_num = s.frame_num; h.last_num = s.frame_num; h.last_offset = 0i64; h.last_msb = 0i64; h.last_lsb = s.poc_lsb; }
+    if (idr) { drop forget_all(h); h.started = true; h.fresh = false; h.open = false; h.last_ref_num = 0i64; }
+    else if (s.frame_num != h.last_ref_num) {
+        // Numbers that are missing: pictures that somebody has left out on purpose, or lost
+        int64:next = (h.last_ref_num + 1i64) & (modulus - 1i64);
+        int64:gap = (s.frame_num - next) & (modulus - 1i64);
+        if (gap > 16i64) { if (!q.gaps) { drop forget_all(h); } next = (s.frame_num - 16i64) & (modulus - 1i64); gap = 16i64; }
+        while (gap > 0i64) decreases gap {
+            drop slide(h, q.max_refs, next, modulus);
+            int64:k = raw free_slot(h);
+            h.frames[k] = FrameRef{ used: true, is_long: false, num: next, wrap: 0i64, index: 0i64, top: 0i64, bottom: 0i64, missing: true };
+            h.last_ref_num = next;
+            if (q.poc_type != 0i64) { if (next < h.last_num) { h.last_offset = h.last_offset + modulus; } h.last_num = next; }
+            next = (next + 1i64) & (modulus - 1i64);
+            gap = gap - 1i64;
+        }
+    }
+    drop count_order(h, q, s, @p);
+    h.active = p.sps;
+    int64:i = 0i64;
+    bool:lost = false;
+    while (i < 17i64) decreases (17i64 - i) { h.refs[i] = h.frames[i]; lost = lost || (h.refs[i].used && h.refs[i].missing); i = i + 1i64; }
+    p.incomplete = (!h.started) || (lost && (!q.gaps)) || (!(raw lists_exist(h, s, modulus)));
+    p.slot = raw free_slot(h);
+    h.now = p;
+    pass VideoStatus.Ok;
+};
+// In which order pictures are shown (clause 8.2.1)
+func:count_order = NIL(H264->:h, H264Sps->:q, H264Slice->:s, H264Picture->:p) never fails {
+    int64:modulus = 1i64 << q.frame_num_bits;
+    if (q.poc_type == 0i64) {
+        int64:size = 1i64 << q.poc_bits;
+        int64:msb = is (p.idr) : 0i64 : h.last_msb;
+        int64:lsb = is (p.idr) : 0i64 : h.last_lsb;
+        if ((s.poc_lsb < lsb) && (lsb - s.poc_lsb >= (size >> 1i64))) { msb = msb + size; }
+        else if ((s.poc_lsb > lsb) && (s.poc_lsb - lsb > (size >> 1i64))) { msb = msb - size; }
+        p.top = raw in_32(msb + s.poc_lsb);
+        p.bottom = raw in_32(p.top + s.delta_bottom);
+        if (p.is_ref) { h.last_msb = msb; h.last_lsb = s.poc_lsb; }
+        pass NIL;
+    }
+    int64:offset = is (p.idr) : 0i64 : h.last_offset;
+    if (!p.idr) { if (h.last_num > s.frame_num) { offset = offset + modulus; } }
+    h.last_offset = offset;
+    h.last_num = s.frame_num;
+    int64:all = offset + s.frame_num;
+    if (q.poc_type == 2i64) { p.top = raw in_32(is (p.idr) : 0i64 : (is (p.is_ref) : 2i64 * all : (2i64 * all) - 1i64)); p.bottom = p.top; pass NIL; }
+    if (q.cycle == 0i64) { all = 0i64; }
+    if ((!p.is_ref) && (all > 0i64)) { all = all - 1i64; }
+    int64:sum = 0i64;
+    int64:expected = 0i64;
+    int64:i = 0i64;
+    while (i < q.cycle) decreases (q.cycle - i) { sum = sum + q.offsets[i]; i = i + 1i64; }
+    if (all > 0i64) {
+        int64:cycles = (all - 1i64) / q.cycle;
+        int64:within = (all - 1i64) % q.cycle;
+        expected = raw in_32(cycles * (raw between(sum, -2147483648i64, 2147483647i64)));
+        i = 0i64;
+        while (i <= within) decreases (within + 1i64 - i) { expected = expected + q.offsets[i]; i = i + 1i64; }
+    }
+    if (!p.is_ref) { expected = expected + q.offset_non_ref; }
+    p.top = raw in_32(expected + s.delta_0);
+    p.bottom = raw in_32(p.top + q.offset_bottom + s.delta_1);
+    pass NIL;
+};
+// What becomes of the others, and of this one, when it is decoded
+func:keep_picture = NIL(H264->:h) never fails {
+    H264Picture:p = h.now;
+    p.clears = p.idr;
+    h.now.clears = p.idr;
+    if (!p.is_ref) { pass NIL; }
+    H264Sps->:q = @h.sps[p.sps];
+    int64:modulus = 1i64 << q.frame_num_bits;
+    FrameRef:mine = FrameRef{ used: true, is_long: false, num: p.frame_num, wrap: 0i64, index: 0i64, top: p.top, bottom: p.bottom, missing: false };
+    h.last_ref_num = p.frame_num;
+    if (p.idr) { if (h.head.make_long) { mine.is_long = true; } h.frames[p.slot] = mine; pass NIL; }
+    if (!h.head.adaptive) { drop slide(h, q.max_refs, p.frame_num, modulus); h.frames[p.slot] = mine; pass NIL; }
+    int64:i = 0i64;
+    while (i < h.head.marks) decreases (h.head.marks - i) {
+        int64:what = h.head.mark[3i64 * i];
+        int64:a = h.head.mark[(3i64 * i) + 1i64];
+        int64:c = h.head.mark[(3i64 * i) + 2i64];
+        i = i + 1i64;
+        pick (what) {
+            (1i64) { int64:k = raw short_ref(h, (p.frame_num - a - 1i64) & (modulus - 1i64)); if (k >= 0i64) { h.frames[k] = NO_REF; } else { h.now.incomplete = h.now.incomplete || (!h.open); } },
+            (2i64) { drop forget_long(h, a); },
+            (3i64) {
+                int64:k = raw short_ref(h, (p.frame_num - a - 1i64) & (modulus - 1i64));
+                if (k < 0i64) { h.now.incomplete = h.now.incomplete || (!h.open); }
+                else { FrameRef:f = h.frames[k]; drop forget_long(h, c); f.is_long = true; f.index = c; h.frames[k] = f; }
+            },
+            (4i64) { int64:k = 0i64; while (k < 17i64) decreases (17i64 - k) { if (h.frames[k].used && h.frames[k].is_long && (h.frames[k].index >= c)) { h.frames[k] = NO_REF; } k = k + 1i64; } },
+            (5i64) {
+                // As if an IDR picture had come: from now on this one is the first
+                drop forget_all(h);
+                int64:low = raw least(p.top, p.bottom);
+                mine.num = 0i64; mine.top = p.top - low; mine.bottom = p.bottom - low;
+                h.last_ref_num = 0i64; h.last_num = 0i64; h.last_offset = 0i64; h.last_msb = 0i64; h.last_lsb = mine.top;
+                h.now.clears = true;
+            },
+            (6i64) { drop forget_long(h, c); mine.is_long = true; mine.index = c; },
+            (*) { }
+        }
+    }
+    // One that is damaged may have kept too many
+    int64:count = 0i64;
+    i = 0i64;
+    while (i < 17i64) decreases (17i64 - i) { if (h.frames[i].used) { count = count + 1i64; } i = i + 1i64; }
+    if (count >= (raw most(q.max_refs, 1i64))) { drop slide(h, q.max_refs, p.frame_num, modulus); }
+    h.frames[p.slot] = mine;
+    pass NIL;
+};
+// How many pictures may be decoded before one that is shown first. When the file doesn't say it, as many as the level allows to be kept
+pub func:h264_reorder = int64(H264Sps->:s) never fails {
+    if (s.reorder >= 0i64) { pass s.reorder; }
+    if (s.poc_type == 2i64) { pass 0i64; }
+    if ((s.profile == 100i64) && ((s.constraints & 4i64) != 0i64)) { pass 0i64; }               // constraint_set3: only pictures that need no other
+    int64:size = 32768i64;
+    pick (s.level) {
+        (9i64, 10i64) { size = 396i64; }, (11i64) { size = is ((s.constraints & 4i64) != 0i64) : 396i64 : 900i64; }, (12i64, 13i64, 20i64) { size = 2376i64; }, (21i64) { size = 4752i64; }, (22i64, 30i64) { size = 8100i64; }, (31i64) { size = 18000i64; },
+        (32i64) { size = 20480i64; }, (42i64) { size = 34816i64; }, (50i64) { size = 110400i64; }, (51i64, 52i64) { size = 184320i64; }, (60i64, 61i64, 62i64) { size = 696320i64; }, (*) { }
+    }
+    pass raw least(size / (s.mbs_wide * s.mbs_high), 16i64);
+};

@@ -1,0 +1,490 @@
+mod:film;
+
+// A film for an application: open it, show its pictures when they are due, go anywhere in it. Nothing here waits, and nothing fails: a worker reads and decodes (film_worker.npk), and here it is only looked at what is there already.
+//
+//     FilmHouse:house = raw film_house(2i64);                          // as many films as are seen at once
+//     {
+//         drop film_worker(raw film_house_shared(@house), 0i64);       // a worker for each, started by the application: in Nitpick no thread lives longer than the block that started it
+//         drop film_worker(raw film_house_shared(@house), 1i64);
+//         Film:film = raw film_open(@house, USUAL_FILM, file);
+//         ... for every picture of the screen: film_hear (film_sound.npk), film_show, film_pixels ...
+//         drop film_close(@film);
+//         drop film_house_stop(@house);
+//     }
+//     drop film_house_close(@house);
+use "../contracts/video_types.npk".*;
+use "../pixels/soft_frames.npk".{is_soft};
+use "../../../npkaudio/src/contracts/shared.npk".*;
+use "./film_memory.npk".*;
+use "./film_worker.npk".{film_memory_free};
+use "./hard_frames.npk".*;
+use "./clock.npk".*;
+use "./order.npk".*;
+use "./recovery.npk".*;
+
+pub struct:FilmHouse = { Shared:s; int64:places; };
+pub func:film_house = FilmHouse(int64:places) never fails { int64:n = raw between(places, 1i64, 64i64); pass FilmHouse{ s: raw share(raw place_word(n, 0i64)), places: n }; };
+// What each worker is started with, and the number of its place
+pub func:film_house_shared = Shared(FilmHouse->:h) never fails { pass h.s; };
+// The workers end soon, and the block that started them can. No film may be used any more after that.
+pub func:film_house_stop = NIL(FilmHouse->:h) never fails {
+    drop set(h.s, H_STOP, 1i64);
+    int64:k = 0i64;
+    while (k < h.places) decreases (h.places - k) { drop tell_change(h.s, raw place_word(k, H_BELL)); k = k + 1i64; }
+    pass NIL;
+};
+// When the workers have ended: gives all memory back
+pub func:film_house_close = NIL(FilmHouse->:h) never fails {
+    int64:k = 0i64;
+    while (k < h.places) decreases (h.places - k) {
+        int64:at = raw get(h.s, raw place_word(k, H_FILM));
+        if (at != 0i64) {
+            Shared:s = Shared{ address: at, count: raw film_words() };
+            int64:file = raw get(s, F_FILE);
+            if (file >= 0i64) { discard(sys(3i64, file) ?| 0i64); }
+            drop film_memory_free(s);
+        }
+        k = k + 1i64;
+    }
+    drop unshare(h.s);
+    h.s = Shared{ address: 0i64, count: 0i64 };
+    pass NIL;
+};
+
+pub struct:FilmConfig = {
+    int64:most_width; int64:most_height;        // no picture has to be larger than this; 0 for any size. Only what this library decodes itself is made smaller
+    bool:sound;                                 // whether the sound should be given to somebody: to film_hear
+    bool:hardware;                              // whether there may be something that decodes what this library can't: film_decoder
+    bool:playing;                               // whether it begins by itself
+};
+pub fixed FilmConfig:USUAL_FILM = FilmConfig{ most_width: 0i64, most_height: 0i64, sound: true, hardware: false, playing: true };
+
+// A picture that hardware decodes or has decoded, in the order in which they are shown
+#[derive(Copy)]
+struct:HardPicture = { int64:number; int64:pts_us; int64:lasts_us; };
+pub struct:Film = {
+    Shared:s; Shared:house; int64:place;
+    bool:known; VideoStatus:status;             // what the worker has found
+    int64:picture; MediaTrack:track; bool:soft; int64:duration_us; bool:seekable;
+    int64:jumps; int64:landed; JumpKind:kind; int64:aim_us;
+    FilmClock:clock; int64:at_us; bool:ended;
+    bool:there; int64:slot; int64:number; int64:pts_us; int64:lasts_us;     // the picture that is seen
+    SyncMetrics:metrics;
+    bool:silent;                                // nothing more will be heard; film_hear says so
+    int64:opened_us;
+    Recovery:recovery; bool:has_hard; HardFrames:hard; PictureOrder:order; List<HardPicture>:line; List<int64>:done;
+    List<uint8>:packet; int64:packet_at; PictureJob:job; bool:wait_key;
+};
+fixed int64:DONE_COUNT = 1024i64;
+fixed int64:LAST_TIME = 9000000000000000i64;
+func:film_with = Film(Shared:s, Shared:house, int64:place) never fails {
+    uint8[1]:none = [0u8];
+    pass Film{ s: s, house: house, place: place, known: false, status: VideoStatus.Ok, picture: -1i64, track: raw no_track(), soft: true, duration_us: 0i64, seekable: false, jumps: 0i64, landed: 0i64, kind: JumpKind.Exact, aim_us: 0i64, clock: raw film_clock(),
+        at_us: 0i64, ended: false, there: false, slot: -1i64, number: 0i64, pts_us: 0i64, lasts_us: 0i64, metrics: NO_METRICS, silent: false, opened_us: -1i64, recovery: raw recovery(), has_hard: false,
+        hard: raw hard_open(VideoCodec.Other, none[0i64...0i64]), order: raw picture_order(0i64), line: raw list_init::<HardPicture>(8i64), done: raw list_init::<int64>(1i64), packet: raw list_init::<uint8>(1i64), packet_at: 0i64,
+        job: PictureJob{ kind: 0i64, pts_us: 0i64, duration_us: 0i64, key: false, again: false, jump: 0i64, place: 0i64, bytes: 0i64 }, wait_key: false };
+};
+// The file, which may be a pipe, belongs to the film from now on. When all places are taken, or there is no memory, the film has the status TooLarge.
+pub func:film_open = Film(FilmHouse->:h, FilmConfig:c, int64:file) never fails {
+    int64:k = 0i64;
+    while (k < h.places) decreases (h.places - k) { if ((raw get(h.s, raw place_word(k, H_FILM))) == 0i64) { break; } k = k + 1i64; }
+    Shared:s = Shared{ address: 0i64, count: 0i64 };
+    if (k < h.places) { s = raw share(raw film_words()); }
+    if (s.count == 0i64) {
+        if (file >= 0i64) { discard(sys(3i64, file) ?| 0i64); }
+        Film:none = raw film_with(s, h.s, -1i64);
+        none.known = true;
+        none.status = VideoStatus.TooLarge;
+        pass move(none);
+    }
+    drop set(s, F_FILE, file);
+    drop set(s, F_MOST_WIDTH, c.most_width);
+    drop set(s, F_MOST_HEIGHT, c.most_height);
+    drop set(s, F_SOUND, is (c.sound) : -2i64 : -1i64);
+    drop set(s, F_HARDWARE, is (c.hardware) : 1i64 : 0i64);
+    Film:f = raw film_with(s, h.s, k);
+    f.clock.playing = c.playing;
+    drop set(h.s, raw place_word(k, H_FILM), s.address);
+    drop tell_change(h.s, raw place_word(k, H_BELL));
+    pass move(f);
+};
+// It isn't shown any more. The worker closes the file, and gives the memory back.
+pub func:film_close = NIL(Film->:f) never fails {
+    if (f.s.count > 0i64) { drop set(f.s, F_STOP, 1i64); drop tell_change(f.s, F_BELL); }
+    f.s = Shared{ address: 0i64, count: 0i64 };
+    f.known = true;
+    f.status = VideoStatus.End;
+    f.there = false;
+    pass NIL;
+};
+func:is_open = bool(Film->:f) never fails { pass ((f.s.count > 0i64) && f.known && (f.status == VideoStatus.Ok)); };
+func:ring = NIL(Film->:f) never fails { drop tell_change(f.s, F_BELL); pass NIL; };
+
+// --- What the worker has done
+func:learn = NIL(Film->:f, int64:now_us) never fails {
+    if (f.opened_us < 0i64) { f.opened_us = raw machine_time(now_us); }
+    if ((!f.known) && (f.s.count > 0i64)) {
+        int64:n = raw get(f.s, F_STATUS);
+        if (n != 0i64) {
+            f.known = true;
+            f.status = raw status_at(n - 1i64);
+            f.duration_us = raw get(f.s, F_DURATION);
+            f.seekable = ((raw get(f.s, F_SEEKABLE)) != 0i64);
+            f.picture = raw get(f.s, F_PICTURE);
+            f.track = raw get_track(f.s, f.picture);
+            f.soft = ((f.picture >= 0i64) && (raw is_soft(f.track.video)));
+            int64:at = raw get(f.s, F_LANDED_AT);
+            f.aim_us = at;
+            drop clock_jump(@f.clock, at, now_us);
+            f.opened_us = raw machine_time(now_us);
+            if (f.picture < 0i64) { f.recovery.state = DecodeState.Unavailable; }
+            if ((f.picture >= 0i64) && (!f.soft)) { while (f.done.count < DONE_COUNT) decreases (DONE_COUNT - f.done.count) { drop list_push(@f.done, 0i64); } }
+        }
+    }
+    if ((raw is_open(f)) && (f.landed != f.jumps)) {
+        if ((raw get(f.s, F_LANDED)) == f.jumps) {
+            f.landed = f.jumps;
+            int64:at = raw get(f.s, F_LANDED_AT);
+            f.aim_us = at;
+            if (f.kind != JumpKind.Pictures) { drop clock_jump(@f.clock, at, now_us); }
+        }
+    }
+    pass NIL;
+};
+func:film_jump = NIL(Film->:f, int64:to_us, JumpKind:kind) never fails {
+    f.jumps = f.jumps + 1i64;
+    // One that only the pictures make doesn't undo another that is still on its way
+    f.kind = is ((kind == JumpKind.Pictures) && (f.landed + 1i64 != f.jumps) && (f.kind != JumpKind.Pictures)) : f.kind : kind;
+    f.aim_us = to_us;
+    drop set(f.s, F_JUMP_TO, to_us);
+    drop set(f.s, F_JUMP_KIND, f.kind =>! int64);
+    drop set(f.s, F_JUMPS, f.jumps);
+    drop ring(f);
+    f.order.waiting = 0i64;
+    drop list_clear(@f.line);
+    drop list_clear(@f.packet);
+    f.packet_at = 0i64;
+    f.wait_key = false;
+    discard(raw recover(@f.recovery, DecodeEvent.Jumped));
+    pass NIL;
+};
+
+// --- Playing
+pub func:film_play = NIL(Film->:f, bool:playing, int64:now_us) never fails {
+    if (playing && f.ended) { if (f.seekable) { drop film_jump(f, 0i64, JumpKind.Exact); } f.ended = false; }
+    drop clock_play(@f.clock, playing, now_us);
+    pass NIL;
+};
+// Goes to a time: to the picture that is seen then, or with `exact` false to the last one before it that can be had at once. False when that isn't possible: a pipe goes only forwards.
+pub func:film_seek = bool(Film->:f, int64:to_us, bool:exact) never fails {
+    if (!(raw is_open(f)) || (!f.seekable)) { pass false; }
+    drop film_jump(f, raw between(to_us, 0i64, is (f.duration_us > 0i64) : f.duration_us : LAST_TIME), is (exact) : JumpKind.Exact : JumpKind.Key);
+    f.ended = false;
+    pass true;
+};
+// How large pictures have to be from now on. Those that are there already stay as they are, but while the film is paused it gets the one that is seen once more
+pub func:film_size = NIL(Film->:f, int64:most_width, int64:most_height) never fails {
+    if (f.s.count == 0i64) { pass NIL; }
+    if (((raw get(f.s, F_MOST_WIDTH)) == most_width) && ((raw get(f.s, F_MOST_HEIGHT)) == most_height)) { pass NIL; }
+    drop set(f.s, F_MOST_WIDTH, most_width);
+    drop set(f.s, F_MOST_HEIGHT, most_height);
+    if ((raw is_open(f)) && f.soft && f.seekable && f.there && ((!f.clock.playing) || f.ended)) { drop film_jump(f, is (f.landed == f.jumps) : f.pts_us : f.aim_us, JumpKind.Pictures); }
+    pass NIL;
+};
+// Another track is heard, or none with -1
+pub func:film_choose_sound = NIL(Film->:f, int64:track) never fails {
+    if (f.s.count == 0i64) { pass NIL; }
+    drop set(f.s, F_SOUND, track);
+    drop set(f.s, F_SOUNDS, (raw get(f.s, F_SOUNDS)) + 1i64);
+    drop ring(f);
+    pass NIL;
+};
+
+#[derive(Copy)]
+pub struct:FilmState = {
+    bool:known; VideoStatus:status;             // whether the file has been looked at, and what it is
+    VideoStatus:trouble;                        // what made it end too early
+    bool:playing; bool:ended; bool:moving;      // `moving`: on the way to another place
+    int64:position_us; int64:duration_us; bool:seekable;
+    int64:tracks; int64:picture; int64:sound;   // which ones are seen and heard, or -1
+    DecodeState:decoder;
+    int64:broken; int64:left_out;               // pictures that couldn't be decoded, and those that were over before they could be
+};
+pub func:film_state = FilmState(Film->:f, int64:now_us) never fails {
+    drop learn(f, now_us);
+    int64:at = is ((f.landed != f.jumps) && (f.kind != JumpKind.Pictures)) : f.aim_us : raw clock_at(f.clock, now_us);
+    if ((f.duration_us > 0i64) && (at > f.duration_us)) { at = f.duration_us; }
+    DecodeState:d = f.recovery.state;
+    if (f.soft && f.known) { d = is (f.there) : DecodeState.Running : DecodeState.Starting; }
+    if (f.ended) { d = DecodeState.Ended; }
+    pass FilmState{ known: f.known, status: f.status, trouble: raw status_at(raw get(f.s, F_TROUBLE)), playing: f.clock.playing && (!f.ended), ended: f.ended, moving: f.landed != f.jumps, position_us: at, duration_us: f.duration_us, seekable: f.seekable,
+        tracks: raw get(f.s, F_TRACKS), picture: f.picture, sound: is (f.known) : raw get(f.s, F_HEARD) : -1i64, decoder: d, broken: raw get(f.s, F_BROKEN), left_out: raw get(f.s, F_LEFT_OUT) };
+};
+// What is known of a track. `status` says whether it can be seen or heard here.
+pub func:film_track = MediaTrack(Film->:f, int64:i) never fails { pass (raw get_track(f.s, i)); };
+
+// --- What is seen
+#[derive(Copy)]
+pub struct:FilmPicture = {
+    bool:there;                                 // whether there is one. It may be seen until there is another
+    bool:fresh;                                 // it is another one than the last time
+    bool:in_hardware;                           // what has decoded it has it: picture `number`. Otherwise film_pixels has it
+    int64:number; int64:pts_us;
+    int64:width; int64:height;                  // as it should be seen
+};
+func:picture_now = FilmPicture(Film->:f, bool:fresh) never fails {
+    FilmPicture:p = FilmPicture{ there: f.there, fresh: fresh, in_hardware: f.there && (!f.soft), number: f.number, pts_us: f.pts_us, width: f.track.width, height: f.track.height };
+    if (f.there && f.soft) { p.width = raw get(f.s, raw slot_word(f.slot, P_WIDTH)); p.height = raw get(f.s, raw slot_word(f.slot, P_HEIGHT)); }
+    pass p;
+};
+// The pixels of the picture that is seen: blue, green, red and 255, row after row without gaps. They stay until film_show is called again. Empty when there is none.
+pub func:film_pixels = fixed uint8[](Film->:f) never fails {
+    if (!f.there || !f.soft || (f.s.count == 0i64)) { pass #wild_slice<uint8>(#wild_ptr<uint8>(f.house.address), 0i64); }
+    pass #wild_slice<uint8>(#wild_ptr<uint8>(raw get(f.s, raw slot_word(f.slot, P_AT))), 4i64 * (raw get(f.s, raw slot_word(f.slot, P_WIDTH))) * (raw get(f.s, raw slot_word(f.slot, P_HEIGHT))));
+};
+// To be called for every picture of the screen: which one of the film belongs there.
+pub func:film_show = FilmPicture(Film->:f, VideoTick->:t) never fails {
+    drop learn(f, t.now_us);
+    if (!(raw is_open(f))) { f.there = false; pass (raw picture_now(f, false)); }
+    bool:arrived = (f.landed == f.jumps);
+    bool:blind = ((f.picture < 0i64) || ((!f.soft) && (raw is_over_with(f.recovery.state))));
+    if ((!f.soft) && (!blind) && (f.recovery.state == DecodeState.Starting) && ((raw machine_time(t.now_us)) - f.opened_us > START_PATIENCE)) { discard(raw recover(@f.recovery, DecodeEvent.Waited)); }
+    bool:all_given = arrived && ((raw get(f.s, F_OVER)) == f.jumps + 1i64);
+    if (arrived && (blind || (all_given && (!(raw has_more(f)))))) { drop clock_seen(@f.clock, t.now_us); }
+    bool:sound = ((raw get(f.s, F_HEARD)) >= 0i64) && (!f.silent);
+    VideoTick:now = <-t;
+    if (!arrived || f.ended) { now.heard = false; }
+    f.at_us = raw clock_turn(@f.clock, @now, sound);
+    bool:runs = f.clock.playing && (!f.clock.held);
+    bool:fresh = false;
+    if (arrived && (!blind)) { fresh = is (f.soft) : raw choose_soft(f, @now, runs) : raw choose_hard(f, @now, runs, all_given); }
+    // The end: nothing comes any more, and the last picture was there as long as it should be
+    if (f.clock.playing && (!f.ended) && arrived && (!sound) && (!f.clock.held)) {
+        bool:seen_all = is (blind) : (f.silent || (f.at_us >= f.duration_us)) : (all_given && (!(raw has_more(f))) && ((!f.there) || (f.at_us >= f.pts_us + f.lasts_us)));
+        if (seen_all) { f.ended = true; drop clock_play(@f.clock, false, t.now_us); discard(raw recover(@f.recovery, DecodeEvent.AllShown)); }
+    }
+    drop tell_time(f.s, TimePage{ jump: f.landed, at_us: raw clock_at(f.clock, t.now_us), since_us: t.now_us, playing: f.clock.playing && (!f.clock.held) });
+    pass (raw picture_now(f, fresh));
+};
+// After how many microseconds film_show has something to do: 0 for the next picture of the screen, and -1 when nothing will change until somebody does something
+pub func:film_rest = int64(Film->:f, int64:now_us) never fails {
+    if (f.s.count == 0i64) { pass -1i64; }
+    if (!f.known) { pass 0i64; }
+    if (f.status != VideoStatus.Ok) { pass -1i64; }
+    if (f.landed != f.jumps) { pass 0i64; }
+    if (f.ended) { pass -1i64; }
+    bool:blind = ((f.picture < 0i64) || ((!f.soft) && (raw is_over_with(f.recovery.state))));
+    if (!f.clock.playing) { pass (is (f.clock.seen || blind || (!f.soft && f.there)) : -1i64 : 0i64); }
+    if (f.clock.held || blind) { pass 0i64; }
+    int64:next = raw next_time(f);
+    pass (is (next == NO_TIME) : 0i64 : raw between(next - (raw clock_at(f.clock, now_us)), 0i64, 1000000i64));
+};
+// To the next picture, while the film stands still. False when it isn't there yet
+pub func:film_step = bool(Film->:f) never fails {
+    if (!(raw is_open(f)) || f.clock.playing || (f.landed != f.jumps)) { pass false; }
+    int64:next = raw next_time(f);
+    if (next == NO_TIME) { pass false; }
+    f.clock.at_us = next;
+    pass true;
+};
+func:next_time = int64(Film->:f) never fails {
+    if (!f.soft) { pass (is (f.line.count > 0i64) : f.line[0i64].pts_us : NO_TIME); }
+    int64:best = NO_TIME;
+    int64:k = 0i64;
+    while (k < SLOTS) decreases (SLOTS - k) { if (raw is_waiting(f, k)) { int64:t = raw get(f.s, raw slot_word(k, P_PTS)); if ((best == NO_TIME) || (t < best)) { best = t; } } k = k + 1i64; }
+    pass best;
+};
+func:is_waiting = bool(Film->:f, int64:k) never fails { pass (((raw get(f.s, raw slot_word(k, P_FULL))) != 0i64) && ((!f.there) || (k != f.slot)) && ((raw get(f.s, raw slot_word(k, P_JUMP))) == f.jumps)); };
+func:has_more = bool(Film->:f) never fails {
+    if (f.soft) { pass (raw next_time(f)) != NO_TIME; }
+    pass ((f.line.count > 0i64) || (f.order.waiting > 0i64) || ((raw jobs_waiting(f.s)) > 0i64) || (f.packet_at < f.packet.count));
+};
+func:note_picture = NIL(Film->:f, VideoTick->:t, int64:pts_us, int64:lasts_us, int64:number, bool:runs) never fails {
+    f.there = true;
+    f.pts_us = pts_us;
+    f.lasts_us = lasts_us;
+    f.number = number;
+    if (runs) { drop note_shown(@f.metrics, pts_us, f.at_us); }
+    drop clock_seen(@f.clock, t.now_us);
+    pass NIL;
+};
+func:choose_soft = bool(Film->:f, VideoTick->:t, bool:runs) never fails {
+    int64:best = -1i64;
+    int64:best_number = 0i64;
+    int64:k = 0i64;
+    bool:first = (!f.clock.seen) || ((f.kind == JumpKind.Pictures) && ((!f.there) || ((raw get(f.s, raw slot_word(f.slot, P_JUMP))) != f.jumps)));
+    while (k < SLOTS) decreases (SLOTS - k) {
+        if (raw is_waiting(f, k)) {
+            int64:n = raw get(f.s, raw slot_word(k, P_NUMBER));
+            if (first) { if ((best < 0i64) || (n < best_number)) { best = k; best_number = n; } }
+            else { if ((n > best_number) && (raw is_due(raw get(f.s, raw slot_word(k, P_PTS)), f.at_us, is (runs) : t.refresh_us : 0i64))) { best = k; best_number = n; } }
+        }
+        k = k + 1i64;
+    }
+    bool:freed = false;
+    k = 0i64;
+    while (k < SLOTS) decreases (SLOTS - k) {
+        // What is from before the last jump, or comes before the one that is seen now, is over
+        if (((raw get(f.s, raw slot_word(k, P_FULL))) != 0i64) && (k != best)) {
+            bool:seen = f.there && (k == f.slot);
+            bool:over = ((raw get(f.s, raw slot_word(k, P_JUMP))) != f.jumps) || ((best >= 0i64) && ((raw get(f.s, raw slot_word(k, P_NUMBER))) < best_number));
+            if (seen && (best < 0i64)) { over = false; }
+            if (over) {
+                if ((!seen) && ((raw get(f.s, raw slot_word(k, P_JUMP))) == f.jumps)) { f.metrics.dropped = f.metrics.dropped +% 1i64; }
+                drop set(f.s, raw slot_word(k, P_FULL), 0i64);
+                freed = true;
+            }
+        }
+        k = k + 1i64;
+    }
+    if (best >= 0i64) {
+        f.slot = best;
+        drop note_picture(f, t, raw get(f.s, raw slot_word(best, P_PTS)), raw get(f.s, raw slot_word(best, P_DURATION)), best_number, runs && (!first));
+    }
+    if (freed) { drop ring(f); }
+    pass best >= 0i64;
+};
+
+// --- Pictures that something else decodes
+// Tells what has become of the decoder, and says what there is to do: MakeSession is the caller's, and everything else is done already.
+pub func:film_decoder = DecodeAction(Film->:f, DecodeEvent:e, int64:now_us) never fails {
+    drop learn(f, now_us);
+    DecodeAction:a = raw recover(@f.recovery, e);
+    if ((a == DecodeAction.Forget) || (a == DecodeAction.GiveUp)) { f.order.waiting = 0i64; drop list_clear(@f.line); drop list_clear(@f.packet); f.packet_at = 0i64; if (!f.soft) { f.there = false; } f.wait_key = true; }
+    if (a == DecodeAction.GoToClock) {
+        drop hard_again(@f.hard);
+        f.wait_key = true;
+        if (f.seekable) { drop film_jump(f, is (f.landed == f.jumps) : raw clock_at(f.clock, now_us) : f.aim_us, JumpKind.Pictures); }
+    }
+    pass a;
+};
+#[derive(Copy)]
+pub struct:FilmJob = { bool:there; VideoCodec:codec; int64:number; int64:slot; };      // a picture to be decoded: the bytes are in film.hard.out, the rest in the header reader of the codec, film.hard.h264[0] and so on, and film.hard.number_in
+fixed FilmJob:NO_JOB = FilmJob{ there: false, codec: VideoCodec.Other, number: 0i64, slot: 0i64 };
+fixed int64:MOST_READY = 4i64;
+// The next picture that should be decoded, in the order in which that has to be done. None when there is none now, or enough are waiting to be seen.
+pub func:film_next_job = FilmJob(Film->:f) never fails {
+    if (!(raw is_open(f)) || f.soft || (f.picture < 0i64) || (!f.recovery.session) || (f.landed != f.jumps)) { pass NO_JOB; }
+    int64:turns = 0i64;
+    while (turns < 64i64) decreases (64i64 - turns) {
+        turns = turns + 1i64;
+        drop prune(f);
+        if (f.line.count + f.order.waiting >= MOST_READY + f.order.depth) { pass NO_JOB; }
+        if (f.packet_at >= f.packet.count) { if (!(raw next_packet(f))) { pass NO_JOB; } continue; }
+        HardStep:x = raw next_step(f);
+        if (x.status != VideoStatus.Ok) { f.packet_at = f.packet.count; continue; }
+        if (x.decode) { f.done[x.number & (DONE_COUNT - 1i64)] = 4i64 * x.number; }
+        f.order.depth = raw between(f.hard.depth, 0i64, MOST_WAITING - 1i64);
+        if (x.show) { discard(raw order_put(@f.order, f.job.pts_us, f.job.duration_us, x.number)); }
+        drop line_up(f, false);
+        if (x.decode) { pass FilmJob{ there: true, codec: f.hard.codec, number: x.number, slot: x.slot }; }
+    }
+    pass NO_JOB;
+};
+func:next_step = HardStep(Film->:f) never fails {
+    HardStep:x = raw step_in(@f.hard, @f.packet, f.packet_at, f.job.pts_us);
+    f.packet_at = raw most(x.next, f.packet_at + 1i64);
+    pass x;
+};
+func:step_in = HardStep(HardFrames->:h, List<uint8>->:b, int64:from, int64:pts_us) never fails { int64:n = b.count; pass (raw hard_next(h, (<-b)[0i64...n], from, pts_us)); };
+// Takes the next entry of the worker's ring
+func:next_packet = bool(Film->:f) never fails {
+    PictureJob:j = raw next_job(f.s);
+    if (j.kind == 0i64) { if ((raw get(f.s, F_OVER)) == f.jumps + 1i64) { drop line_up(f, true); } pass false; }
+    drop list_clear(@f.packet);
+    f.packet_at = 0i64;
+    bool:wanted = ((j.kind == JOB_CODEC) || (j.jump == f.jumps));
+    if (wanted) {
+        int64:size = 8i64 * (raw get(f.s, F_BYTES));
+        fixed uint8[]:b = #wild_slice<uint8>(#wild_ptr<uint8>((raw get(f.s, F_BYTES_AT)) + (j.place % (raw most(size, 1i64)))), j.bytes);
+        drop list_reserve(@f.packet, j.bytes);
+        int64:i = 0i64;
+        while (i < b.len) decreases (b.len - i) { drop list_push(@f.packet, b[i]); i = i + 1i64; }
+    }
+    drop drop_job(f.s, @j);
+    drop ring(f);
+    if (j.kind == JOB_CODEC) { drop open_hard(f); pass true; }
+    if (!wanted) { pass true; }
+    f.job = j;
+    if (j.again) { drop hard_again(@f.hard); }
+    if (f.wait_key) { if (!j.key) { drop list_clear(@f.packet); pass true; } if (!j.again) { drop hard_again(@f.hard); } f.wait_key = false; }
+    pass true;
+};
+func:open_hard = NIL(Film->:f) never fails { f.hard = raw hard_with(f.track.video, @f.packet); f.has_hard = true; drop list_clear(@f.packet); pass NIL; };
+func:hard_with = HardFrames(VideoCodec:c, List<uint8>->:b) never fails { int64:n = b.count; pass (raw hard_open(c, (<-b)[0i64...n])); };
+// From the order in which they were decoded to that in which they are shown
+func:line_up = NIL(Film->:f, bool:all) never fails {
+    int64:left = MOST_WAITING + 1i64;
+    while ((raw order_due(@f.order, all)) && (left > 0i64)) decreases left {
+        left = left - 1i64;
+        WaitingPicture:w = raw order_take(@f.order);
+        int64:n = f.line.count;
+        // How long the one before lasts is known only now
+        if (n > 0i64) { HardPicture:before = f.line[n - 1i64]; if (w.pts_us > before.pts_us) { before.lasts_us = w.pts_us - before.pts_us; f.line[n - 1i64] = before; } }
+        drop list_push(@f.line, HardPicture{ number: w.picture, pts_us: w.pts_us, lasts_us: w.duration_us });
+    }
+    pass NIL;
+};
+func:drop_from_line = NIL(Film->:f, int64:n) never fails {
+    int64:left = f.line.count - n;
+    int64:i = 0i64;
+    while (i < left) decreases (left - i) { f.line[i] = f.line[n + i]; i = i + 1i64; }
+    drop list_truncate(@f.line, left);
+    pass NIL;
+};
+// What comes before the time that somebody has jumped to is decoded, but not seen
+func:prune = NIL(Film->:f) never fails {
+    if (f.kind == JumpKind.Key) { pass NIL; }
+    while (f.line.count > 1i64) decreases f.line.count { if (f.line[1i64].pts_us > f.aim_us) { pass NIL; } drop drop_from_line(f, 1i64); }
+    pass NIL;
+};
+// 0 while it is being decoded, 1 when it is there, 2 when nothing came of it
+func:how_far = int64(Film->:f, int64:number) never fails { int64:v = f.done[number & (DONE_COUNT - 1i64)]; pass (is ((v >> 2i64) == number) : v & 3i64 : 2i64); };
+pub func:film_job_done = NIL(Film->:f, int64:number, bool:good) never fails {
+    if ((number < 1i64) || (f.done.count < DONE_COUNT)) { pass NIL; }
+    int64:k = number & (DONE_COUNT - 1i64);
+    if ((f.done[k] >> 2i64) != number) { pass NIL; }
+    f.done[k] = (4i64 * number) + (is (good) : 1i64 : 2i64);
+    if (good) { discard(raw recover(@f.recovery, DecodeEvent.PictureDecoded)); }
+    pass NIL;
+};
+// Whether a picture may still be shown. When not, and nothing is built on it any more, its memory can be used for another one
+pub func:film_keeps = bool(Film->:f, int64:number) never fails {
+    if (f.there && (!f.soft) && (f.number == number)) { pass true; }
+    int64:i = 0i64;
+    while (i < f.line.count) decreases (f.line.count - i) { if (f.line[i].number == number) { pass true; } i = i + 1i64; }
+    i = 1i64;
+    while ((i <= f.order.waiting) && (i < 33i64)) decreases (33i64 - i) { if (f.order.list[i].picture == number) { pass true; } i = i + 1i64; }
+    pass false;
+};
+// Whether the first picture of the line is the one at the time that was jumped to, or comes behind it: that is known when the next one is, or when it lasts that long
+func:is_certain = bool(Film->:f, bool:all_given) never fails { HardPicture:p = f.line[0i64]; pass ((f.kind == JumpKind.Key) || (f.line.count > 1i64) || (p.pts_us + p.lasts_us > f.aim_us) || all_given); };
+func:choose_hard = bool(Film->:f, VideoTick->:t, bool:runs, bool:all_given) never fails {
+    if (all_given && ((raw jobs_waiting(f.s)) == 0i64) && (f.packet_at >= f.packet.count)) { drop line_up(f, true); }
+    drop prune(f);
+    // Those that couldn't be decoded
+    int64:i = 0i64;
+    while (i < f.line.count) decreases (f.line.count - i) {
+        if ((raw how_far(f, f.line[i].number)) != 2i64) { i = i + 1i64; continue; }
+        int64:k = i;
+        while (k + 1i64 < f.line.count) decreases (f.line.count - k) { f.line[k] = f.line[k + 1i64]; k = k + 1i64; }
+        drop list_truncate(@f.line, f.line.count - 1i64);
+    }
+    int64:n = f.line.count;
+    if (n == 0i64) { pass false; }
+    if (!(raw is_certain(f, all_given))) { pass false; }
+    int64:best = -1i64;
+    bool:first = !f.clock.seen;
+    if (first) { if ((raw how_far(f, f.line[0i64].number)) == 1i64) { best = 0i64; } }
+    else {
+        i = 0i64;
+        while (i < n) decreases (n - i) { if (!(raw is_due(f.line[i].pts_us, f.at_us, is (runs) : t.refresh_us : 0i64))) { break; } if ((raw how_far(f, f.line[i].number)) == 1i64) { best = i; } i = i + 1i64; }
+    }
+    if (best < 0i64) { pass false; }
+    HardPicture:p = f.line[best];
+    f.metrics.dropped = f.metrics.dropped +% best;
+    drop drop_from_line(f, best + 1i64);
+    drop note_picture(f, t, p.pts_us, p.lasts_us, p.number, runs && (!first));
+    discard(raw recover(@f.recovery, DecodeEvent.PictureShown));
+    pass true;
+};

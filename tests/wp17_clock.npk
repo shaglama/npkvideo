@@ -1,0 +1,101 @@
+mod:wp17_clock;
+
+use "../src/contracts/video_types.npk".*;
+use "../src/play/order.npk".*;
+use "../src/play/clock.npk".*;
+use "../src/play/recovery.npk".*;
+use "./batch.npk".*;
+use "./words.npk".*;
+
+func:event_at = DecodeEvent(int64:n) never fails {
+    pick (n) {
+        (0i64) { pass DecodeEvent.DecoderThere; }, (1i64) { pass DecodeEvent.DecoderUnfit; }, (2i64) { pass DecodeEvent.DecoderLost; }, (3i64) { pass DecodeEvent.DecoderGone; },
+        (4i64) { pass DecodeEvent.SessionMade; }, (5i64) { pass DecodeEvent.SessionRefused; }, (6i64) { pass DecodeEvent.PictureDecoded; }, (7i64) { pass DecodeEvent.PictureShown; },
+        (8i64) { pass DecodeEvent.Waited; }, (9i64) { pass DecodeEvent.AllShown; }, (*) { pass DecodeEvent.Jumped; }
+    }
+};
+// A case is numbers of 8 bytes. n[0]: 0 pictures with their times go through an order with room for n[1]; comes which one is taken out, and after how many went in. 1 a clock: groups of six numbers, an operation and what belongs to
+// it. 2 events of a recovery: comes the state and what to do, after each. 3 pairs of numbers: how far a picture was from its time
+pub func:main = int32(cstring[]:argv) {
+    FileBytes:file = raw load_file(raw arg(argv, 1i64));
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        at = c.to;
+        fixed uint8[]:d = b[c.from...c.to];
+        int64:n = d.len / 8i64;
+        Out:o = raw out_make();
+        int64:i = 0i64;
+        if (c.n[0i64] == 0i64) {
+            PictureOrder:q = raw picture_order(c.n[1i64]);
+            while (i < n) decreases (n - i) {
+                if (!(raw order_put(@q, raw get64(d, 8i64 * i), 7i64, i))) { drop put64(@o, -1i64); drop put64(@o, i); }
+                i = i + 1i64;
+                int64:left = 40i64;
+                while ((raw order_due(@q, i == n)) && (left > 0i64)) decreases left { left = left - 1i64; WaitingPicture:w = raw order_take(@q); drop put64(@o, w.picture); drop put64(@o, i); }
+            }
+            if ((raw order_due(@q, true)) || ((raw order_take(@q)).duration_us != 0i64)) { drop put64(@o, -2i64); }
+        }
+        else { if (c.n[0i64] == 1i64) {
+            FilmClock:k = raw film_clock();
+            while (i + 6i64 <= n) decreases (n - i) {
+                int64[6]:v = [];
+                int64:j = 0i64;
+                while (j < 6i64) decreases (6i64 - j) { v[j] = raw get64(d, 8i64 * (i + j)); j = j + 1i64; }
+                i = i + 6i64;
+                pick (v[0i64]) {
+                    (0i64) { drop clock_jump(@k, v[1i64], v[2i64]); },
+                    (1i64) { drop clock_play(@k, v[1i64] == 1i64, v[2i64]); },
+                    (2i64) { drop clock_seen(@k, v[2i64]); },
+                    (*) { VideoTick:t = VideoTick{ now_us: v[2i64], shown_at_us: v[3i64], refresh_us: 0i64, heard: v[4i64] >= 0i64, heard_us: v[4i64] }; drop put64(@o, raw clock_turn(@k, @t, v[1i64] == 1i64)); }
+                }
+            }
+        }
+        else { if (c.n[0i64] == 2i64) {
+            Recovery:r = raw recovery();
+            while (i < d.len) decreases (d.len - i) {
+                DecodeAction:a = raw recover(@r, raw event_at(d[i] => int64));
+                drop put_byte(@o, (r.state =>! int64) =>! uint8);
+                drop put_byte(@o, (a =>! int64) =>! uint8);
+                i = i + 1i64;
+            }
+        }
+        else {
+            SyncMetrics:m = NO_METRICS;
+            while (i + 3i64 <= n) decreases (n - i) {
+                int64:pts = raw get64(d, 8i64 * i);
+                int64:seen = raw get64(d, 8i64 * (i + 1i64));
+                drop put64(@o, (raw sync_of(pts, seen)) =>! int64);
+                drop put64(@o, is (raw is_due(pts, seen, raw get64(d, 8i64 * (i + 2i64)))) : 1i64 : 0i64);
+                drop note_shown(@m, pts, seen);
+                i = i + 3i64;
+            }
+            int64[5]:v = [m.shown, m.early, m.late, m.last_us, m.farthest_us];
+            i = 0i64;
+            while (i < 5i64) decreases (5i64 - i) { drop put64(@o, v[i]); i = i + 1i64; }
+        } } }
+        drop answer(0i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+    }
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

@@ -1,0 +1,112 @@
+# Every gate of scripts/ci.sh on GitHub-hosted runners, in four parts.
+# Tools and the other libraries come from .github/ci/pins.env, and conformance streams from tests/assets.lock; all are checked, and nothing here uses a secret. NIKOS is not available on hosted runners, so its proofs are left out there (NPKVIDEO_ALLOW_NO_NIKOS=1).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gates:
+    name: gates ${{ matrix.part }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["1/4", "2/4", "3/4", "4/4"]
+    defaults:
+      run:
+        working-directory: npkvideo
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: npkvideo
+          persist-credentials: false
+
+      - name: Read pins
+        id: pins
+        run: |
+          source .github/ci/pins.env
+          echo "npkc=$NITPICK_COMMIT" >> "$GITHUB_OUTPUT"
+          for name in npkaudio npkbus npkcompress npkimg npktext-bidi; do
+            pin="$(tr a-z- A-Z_ <<< "$name")_COMMIT"
+            echo "$name=${!pin}" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Check out Nitpick beside it (its library)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: alternative-intelligence-cp/nitpick
+          ref: ${{ steps.pins.outputs.npkc }}
+          path: nitpick
+          persist-credentials: false
+
+      - name: Check out npkaudio beside it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: shaglama/npkaudio
+          ref: ${{ steps.pins.outputs.npkaudio }}
+          path: npkaudio
+          persist-credentials: false
+
+      - name: Check out npkbus beside it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: shaglama/npkbus
+          ref: ${{ steps.pins.outputs.npkbus }}
+          path: npkbus
+          persist-credentials: false
+
+      - name: Check out npkcompress beside it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: shaglama/npkcompress
+          ref: ${{ steps.pins.outputs.npkcompress }}
+          path: npkcompress
+          persist-credentials: false
+
+      - name: Check out npkimg beside it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: shaglama/npkimg
+          ref: ${{ steps.pins.outputs.npkimg }}
+          path: npkimg
+          persist-credentials: false
+
+      - name: Check out npktext-bidi beside it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: shaglama/npktext-bidi
+          ref: ${{ steps.pins.outputs.npktext-bidi }}
+          path: npktext-bidi
+          persist-credentials: false
+
+      - name: Tool cache (keyed by compiler commit and CI files)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/npkvideo-tools
+          key: npkvideo-tools-ubuntu-26.04-npkc-${{ steps.pins.outputs.npkc }}-${{ hashFiles('npkvideo/.github/ci/**') }}
+
+      - name: Cache of conformance streams
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/npkvideo/assets
+          key: npkvideo-assets-${{ hashFiles('npkvideo/tests/assets.lock') }}
+
+      - name: Set up pinned tools and assets
+        run: bash .github/ci/setup-tools.sh "$HOME/npkvideo-tools"
+
+      - name: Run gates
+        run: |
+          source "$HOME/npkvideo-tools/env.sh"
+          bash scripts/ci.sh --part ${{ matrix.part }}

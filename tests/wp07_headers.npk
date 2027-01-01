@@ -1,0 +1,200 @@
+mod:wp07_headers;
+
+use "../src/contracts/video_types.npk".*;
+use "../src/bitstream/header_bits.npk".*;
+use "../src/bitstream/h264.npk".*;
+use "../src/bitstream/hevc.npk".*;
+use "../src/bitstream/av1.npk".*;
+use "../src/bitstream/vp9.npk".*;
+use "./batch.npk".*;
+use "./words.npk".*;
+
+// What a stream says of its pictures. The first case of a stream has n[0] = 1, the codec in n[1], and what describes it, the others are its packets. Each answer: a status, how many numbers were read, how many slices there are, and then these numbers,
+// the picture's own, its references, and its slices.
+func:put_noted = NIL(Out->:o, HeaderBits->:r) never fails { int64:i = 0i64; while (i < r.noted.count) decreases (r.noted.count - i) { drop put64(o, r.noted[i]); i = i + 1i64; } drop list_clear(@r.noted); pass NIL; };
+func:is_one = int64(bool:b) pure never fails { pass (is (b) : 1i64 : 0i64); };
+func:h264_case = NIL(H264->:h, fixed uint8[]:b) never fails {
+    List<uint8>:out = raw list_init::<uint8>(1024i64);
+    VideoStatus:s = raw h264_picture(h, b, @out);
+    int64:noted = h.bits.noted.count;
+    Out:o = raw out_make();
+    drop put_noted(@o, @h.bits);
+    H264Picture:p = h.now;
+    int64[13]:v = [raw is_one(p.idr), raw is_one(p.is_ref), raw is_one(p.intra), raw is_one(p.clears), p.sps, p.pps, p.frame_num, p.idr_id, p.top, p.bottom, p.slot, raw is_one(p.incomplete), h.sets];
+    int64:i = 0i64;
+    while (i < 13i64) decreases (13i64 - i) { drop put64(@o, v[i]); i = i + 1i64; }
+    i = 0i64;
+    while (i < 17i64) decreases (17i64 - i) {
+        FrameRef:f = h.refs[i];
+        int64[6]:w = [raw is_one(f.used), raw is_one(f.is_long), is (f.is_long) : f.index : f.num, f.top, f.bottom, raw is_one(f.missing)];
+        int64:k = 0i64;
+        while (k < 6i64) decreases (6i64 - k) { drop put64(@o, w[k]); k = k + 1i64; }
+        i = i + 1i64;
+    }
+    i = 0i64;
+    while (i < h.slices.count) decreases (h.slices.count - i) { drop put64(@o, h.slices[i]); i = i + 1i64; }
+    drop put_text(@o, out[0i64...out.count]);
+    drop answer(s =>! int64, noted, h.slices.count, out.count, o.bytes[0i64...o.n]);
+    pass NIL;
+};
+func:put_slices = NIL(Out->:o, List<int64>->:slices, List<uint8>->:out) never fails {
+    int64:i = 0i64;
+    while (i < (<-slices).count) decreases ((<-slices).count - i) { drop put64(o, (<-slices)[i]); i = i + 1i64; }
+    drop put_text(o, (<-out)[0i64...(<-out).count]);
+    pass NIL;
+};
+func:hevc_case = NIL(Hevc->:h, fixed uint8[]:b) never fails {
+    List<uint8>:out = raw list_init::<uint8>(1024i64);
+    VideoStatus:s = raw hevc_picture(h, b, @out);
+    int64:noted = h.bits.noted.count;
+    Out:o = raw out_make();
+    drop put_noted(@o, @h.bits);
+    HevcPicture:p = h.now;
+    int64[20]:v = [raw is_one(p.irap), raw is_one(p.idr), raw is_one(p.is_ref), raw is_one(p.clears), raw is_one(p.unshown), raw is_one(p.incomplete), p.type, p.vps, p.sps, p.pps, p.poc, p.slot, p.set, p.set_bits, p.set_from, p.before, p.after, p.long, h.sets, 0i64];
+    int64:i = 0i64;
+    while (i < 20i64) decreases (20i64 - i) { drop put64(@o, v[i]); i = i + 1i64; }
+    i = 0i64;
+    while (i < 17i64) decreases (17i64 - i) { HevcRef:f = h.refs[i]; drop put64(@o, raw is_one(f.used)); drop put64(@o, raw is_one(f.is_long)); drop put64(@o, f.poc); i = i + 1i64; }
+    i = 0i64;
+    while (i < 24i64) decreases (24i64 - i) { drop put64(@o, h.lists[i]); i = i + 1i64; }
+    drop put_slices(@o, @h.slices, @out);
+    drop answer(s =>! int64, noted, h.slices.count, out.count, o.bytes[0i64...o.n]);
+    pass NIL;
+};
+func:put_all = NIL(Out->:o, fixed int64[]:v) never fails { int64:i = 0i64; while (i < v.len) decreases (v.len - i) { drop put64(o, v[i]); i = i + 1i64; } pass NIL; };
+func:put_av1 = NIL(Out->:o, Av1Picture->:p) never fails {
+    int64[24]:a = [p.type, p.width, p.upscaled, p.height, p.hint, raw is_one(p.showable), raw is_one(p.resilient), raw is_one(p.no_cdf_update), raw is_one(p.no_cdf_end), raw is_one(p.screen_tools), raw is_one(p.integer_mv), raw is_one(p.own_size), p.primary, p.refresh,
+        p.render_width, p.render_height, p.denom, raw is_one(p.superres), raw is_one(p.intrabc), raw is_one(p.short_refs), raw is_one(p.fine_mv), p.filter, raw is_one(p.motion_modes), raw is_one(p.ref_mvs)];
+    drop put_all(o, a[0i64...24i64]);
+    drop put_all(o, p.ref[0i64...7i64]);
+    int64[8]:b = [raw is_one(p.uniform), p.size_bytes, p.columns_log2, p.rows_log2, p.columns, p.rows, p.context_tile, 0i64];
+    drop put_all(o, b[0i64...8i64]);
+    drop put_all(o, p.column[0i64...65i64]);
+    drop put_all(o, p.row[0i64...65i64]);
+    int64[14]:c = [p.q, p.q_y_dc, p.q_u_dc, p.q_u_ac, p.q_v_dc, p.q_v_ac, raw is_one(p.matrices), p.qm_y, p.qm_u, p.qm_v, raw is_one(p.segments), raw is_one(p.segment_map), raw is_one(p.segment_temporal), raw is_one(p.segment_data)];
+    drop put_all(o, c[0i64...14i64]);
+    drop put_all(o, p.feature[0i64...8i64]);
+    drop put_all(o, p.value[0i64...64i64]);
+    int64[6]:d = [raw is_one(p.delta_q), p.delta_q_res, raw is_one(p.delta_lf), p.delta_lf_res, raw is_one(p.delta_lf_multi), raw is_one(p.all_lossless)];
+    drop put_all(o, d[0i64...6i64]);
+    drop put_all(o, p.level[0i64...4i64]);
+    int64[3]:e = [p.sharpness, raw is_one(p.lf_deltas), raw is_one(p.lf_update)];
+    drop put_all(o, e[0i64...3i64]);
+    drop put_all(o, p.ref_delta[0i64...8i64]);
+    drop put_all(o, p.mode_delta[0i64...2i64]);
+    drop put64(o, p.damping);
+    drop put64(o, p.cdef_bits);
+    drop put_all(o, p.cdef[0i64...32i64]);
+    drop put_all(o, p.lr_type[0i64...3i64]);
+    drop put_all(o, p.lr_size[0i64...3i64]);
+    int64[7]:f = [p.tx_mode, raw is_one(p.compound), raw is_one(p.skip_mode), p.skip_a, p.skip_b, raw is_one(p.warped), raw is_one(p.reduced_tx)];
+    drop put_all(o, f[0i64...7i64]);
+    drop put_all(o, p.motion_type[0i64...8i64]);
+    drop put_all(o, p.motion[0i64...48i64]);
+    int64[14]:g = [raw is_one(p.grain.apply), raw is_one(p.grain.update), p.grain.seed, p.grain.points_y, p.grain.points_cb, p.grain.points_cr, raw is_one(p.grain.from_luma), p.grain.scaling, p.grain.lag, p.grain.shift, p.grain.scale_shift, raw is_one(p.grain.overlap),
+        raw is_one(p.grain.clip), p.grain.from];
+    drop put_all(o, g[0i64...14i64]);
+    drop put_all(o, p.grain.curve_y[0i64...28i64]);
+    drop put_all(o, p.grain.curve_cb[0i64...20i64]);
+    drop put_all(o, p.grain.curve_cr[0i64...20i64]);
+    drop put_all(o, p.grain.around_y[0i64...24i64]);
+    drop put_all(o, p.grain.around_cb[0i64...25i64]);
+    drop put_all(o, p.grain.around_cr[0i64...25i64]);
+    drop put_all(o, p.grain.cb[0i64...3i64]);
+    drop put_all(o, p.grain.cr[0i64...3i64]);
+    pass NIL;
+};
+// One answer for each picture of the packet, and the last one has -1 as its third number
+func:av1_case = NIL(Av1->:h, fixed uint8[]:b) never fails {
+    List<uint8>:out = raw list_init::<uint8>(1024i64);
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        VideoStatus:s = raw av1_picture(h, b, at, @out);
+        at = is (s == VideoStatus.Ok) : h.next : b.len;
+        int64:noted = h.bits.noted.count;
+        Out:o = raw out_make();
+        drop put_noted(@o, @h.bits);
+        int64[8]:v = [h.shows, raw is_one(h.incomplete), h.now.slot, raw is_one(h.now.shown), h.now.bias, raw is_one(h.now.lossless), h.header_at, h.sets];
+        drop put_all(@o, v[0i64...8i64]);
+        drop put_av1(@o, @h.now);
+        int64:i = 0i64;
+        while (i < 8i64) decreases (8i64 - i) { drop put64(@o, is (h.kept[i].there) : h.kept[i].slot : -1i64); i = i + 1i64; }
+        drop put_slices(@o, @h.tiles, @out);
+        drop answer(s =>! int64, noted, h.tiles.count, out.count, o.bytes[0i64...o.n]);
+    }
+    drop answer(0i64, 0i64, -1i64, 0i64, b[0i64...0i64]);
+    pass NIL;
+};
+func:vp9_case = NIL(Vp9->:h, fixed uint8[]:b) never fails {
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        VideoStatus:s = raw vp9_picture(h, b, at);
+        at = is (s == VideoStatus.Ok) : h.next : b.len;
+        int64:noted = h.bits.noted.count;
+        Out:o = raw out_make();
+        drop put_noted(@o, @h.bits);
+        Vp9Picture:p = h.now;
+        int64[40]:v = [h.shows, raw is_one(h.incomplete), h.at, h.size, p.slot, p.type, raw is_one(p.shown), raw is_one(p.intra), p.refresh, p.width, p.height, p.render_width, p.render_height, p.depth, p.ref[0i64], p.ref[1i64], p.ref[2i64], p.bias, p.filter, p.context,
+            raw is_one(p.last_mvs), p.ref_delta[0i64], p.ref_delta[1i64], p.ref_delta[2i64], p.ref_delta[3i64], p.mode_delta[0i64], p.mode_delta[1i64], p.columns_log2, p.rows_log2, p.header_bytes, p.compressed_bytes, raw is_one(p.lossless), raw is_one(p.segments),
+            raw is_one(p.segment_absolute), 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+        drop put_all(@o, v[0i64...40i64]);
+        drop put_all(@o, p.feature[0i64...8i64]);
+        drop put_all(@o, p.value[0i64...32i64]);
+        int64:i = 0i64;
+        while (i < 8i64) decreases (8i64 - i) { drop put64(@o, is (h.kept[i].there) : h.kept[i].slot : -1i64); i = i + 1i64; }
+        drop answer(s =>! int64, noted, 0i64, 0i64, o.bytes[0i64...o.n]);
+    }
+    drop answer(0i64, 0i64, -1i64, 0i64, b[0i64...0i64]);
+    pass NIL;
+};
+func:run = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    int64:at = 0i64;
+    int64:codec = 0i64;
+    uint8[1]:none = [0u8];
+    H264:h = raw h264_open(none[0i64...0i64]);
+    Hevc:e = raw hevc_open(none[0i64...0i64]);
+    Av1:a = raw av1_open(none[0i64...0i64]);
+    Vp9:v = raw vp9_open();
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        at = c.to;
+        fixed uint8[]:f = b[c.from...c.to];
+        if (c.n[0i64] == 1i64) {
+            codec = c.n[1i64];
+            if (codec == 0i64) { h = raw h264_open(f); h.bits.noting = true; }
+            if (codec == 1i64) { e = raw hevc_open(f); e.bits.noting = true; }
+            if (codec == 2i64) { a = raw av1_open(f); a.bits.noting = true; }
+            if (codec == 3i64) { v = raw vp9_open(); v.bits.noting = true; }
+            drop answer(codec, 0i64, 0i64, 0i64, none[0i64...0i64]);
+            continue;
+        }
+        if (codec == 0i64) { drop h264_case(@h, f); }
+        if (codec == 1i64) { drop hevc_case(@e, f); }
+        if (codec == 2i64) { drop av1_case(@a, f); }
+        if (codec == 3i64) { drop vp9_case(@v, f); }
+    }
+    pass NIL;
+};
+func:main = int32(cstring[]:argv) { drop run(raw arg(argv, 1i64)); exit 0i32; };
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

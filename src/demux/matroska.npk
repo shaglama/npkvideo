@@ -1,0 +1,610 @@
+mod:matroska;
+
+// Matroska and WebM files (RFC 9559, in the EBML of RFC 8794): elements in each other, each with a number of up to 4 bytes and a size of up to 8. What doesn't know its own size ends where something begins that can't be
+// in it: a program that records writes it so, for it can't know yet. Where a file is damaged it goes on with the next cluster.
+//
+// As in mp4.npk, packets are only found here.
+use "../contracts/video_types.npk".*;
+use "../../../npkaudio/src/contracts/audio_types.npk".{AudioCodec};
+use "./byte_source.npk".*;
+use "./mp4.npk".{big, copy_of, set_aspect};
+
+fixed int64:FAR = 1152921504606846976i64;       // 2^60
+fixed int64:E_HEAD = 440786851i64; fixed int64:E_SEGMENT = 408125543i64; fixed int64:E_SEEK_HEAD = 290298740i64; fixed int64:E_INFO = 357149030i64; fixed int64:E_TRACKS = 374648427i64; fixed int64:E_CUES = 475249515i64;
+fixed int64:E_CLUSTER = 524531317i64; fixed int64:E_TAGS = 307544935i64; fixed int64:E_CHAPTERS = 272869232i64; fixed int64:E_FILES = 423732329i64;
+fixed int64:E_TIME = 231i64; fixed int64:E_SIMPLE = 163i64; fixed int64:E_GROUP = 160i64; fixed int64:E_BLOCK = 161i64; fixed int64:E_DURATION = 155i64; fixed int64:E_REFERENCE = 251i64; fixed int64:E_DISCARD = 30114i64;
+
+// --- Elements
+#[derive(Copy)]
+pub struct:Element = { int64:id; int64:body; int64:size; };     // id is 0 when there is none; size is -1 when it doesn't know it
+fixed Element:NO_ELEMENT = Element{ id: 0i64, body: 0i64, size: 0i64 };
+// A number of 1 to `most_bytes` bytes, whose first byte says how many there are: with the bit that says so, or without. -1 when there is none; -2 when all of its bits are ones.
+pub struct:Vint = { int64:value; int64:bytes; };
+pub func:vint_at = Vint(fixed uint8[]:b, int64:at, int64:most_bytes, bool:whole) never fails {
+    Vint:v = Vint{ value: -1i64, bytes: 0i64 };
+    if ((at < 0i64) || (at >= b.len)) { pass v; }
+    int64:first = b[at] => int64;
+    int64:n = 1i64;
+    int64:mark = 128i64;
+    while ((n <= 8i64) && ((first & mark) == 0i64)) decreases (9i64 - n) { n = n + 1i64; mark = mark >> 1i64; }
+    if ((n > most_bytes) || (at + n > b.len)) { pass v; }
+    v.bytes = n;
+    int64:rest = first & (mark - 1i64);
+    bool:ones = (rest == mark - 1i64);
+    int64:i = 1i64;
+    while (i < n) decreases (n - i) { int64:x = b[at + i] => int64; ones = ones && (x == 255i64); rest = (rest << 8i64) | x; i = i + 1i64; }
+    v.value = is (whole) : rest | (mark << (8i64 * (n - 1i64))) : rest;
+    if (ones) { v.value = -2i64; }
+    // No number is all zeros
+    if (whole && (rest == 0i64)) { v.value = -1i64; }
+    pass v;
+};
+func:element_in = Element(fixed uint8[]:b, int64:at, int64:stop) never fails {
+    Vint:i = raw vint_at(b, at, 4i64, true);
+    if (i.value < 0i64) { pass NO_ELEMENT; }
+    Vint:n = raw vint_at(b, at + i.bytes, 8i64, false);
+    if (n.value == -1i64) { pass NO_ELEMENT; }
+    int64:body = at + i.bytes + n.bytes;
+    int64:size = is (n.value == -2i64) : -1i64 : n.value;
+    if ((body > stop) || (size > stop - body)) { pass NO_ELEMENT; }
+    pass Element{ id: i.value, body: body, size: size };
+};
+func:element_at = Element(ByteSource->:s, int64:at) never fails {
+    int64:n = raw source_has(s, at, 12i64);
+    if (n < 2i64) { pass NO_ELEMENT; }
+    Element:e = raw element_in(s.held[(at - s.from)...(at - s.from + n)], 0i64, FAR);
+    e.body = at + e.body;
+    pass e;
+};
+// Inside an element that is here as a whole: the first child from `at` on that has this number
+func:part = Element(fixed uint8[]:b, int64:from, int64:stop, int64:id) never fails {
+    int64:at = from;
+    while (at < stop) decreases (stop - at) {
+        Element:e = raw element_in(b, at, stop);
+        if ((e.id == 0i64) || (e.size < 0i64)) { pass NO_ELEMENT; }
+        if (e.id == id) { pass e; }
+        at = e.body + e.size;
+    }
+    pass NO_ELEMENT;
+};
+func:number_in = int64(fixed uint8[]:b, Element:e) never fails { int64:v = raw big(b, e.body, raw least(e.size, 8i64)); pass (is ((v > FAR) || (v < 0i64)) : FAR : v); };
+func:number_of = int64(fixed uint8[]:b, Element:within, int64:id, int64:usual) never fails { Element:e = raw part(b, within.body, within.body + within.size, id); pass (is (e.id == 0i64) : usual : raw number_in(b, e)); };
+func:signed_in = int64(fixed uint8[]:b, Element:e) never fails {
+    if ((e.size < 1i64) || (e.size > 7i64)) { pass 0i64; }
+    int64:v = raw big(b, e.body, e.size);
+    pass (is ((v >> ((8i64 * e.size) - 1i64)) == 0i64) : v : v - (1i64 << (8i64 * e.size)));
+};
+// A floating point number of 4 or 8 bytes times 1000, as a whole number: no instruction works with floating point here
+pub func:thousandths = int64(fixed uint8[]:b, int64:at, int64:size) never fails {
+    int64:digits = 0i64;
+    int64:power = 0i64;
+    if (size == 4i64) { int64:v = raw big(b, at, 4i64); digits = v & 8388607i64; power = (v >> 23i64) & 511i64; if ((power == 0i64) || (power >= 255i64)) { pass 0i64; } digits = digits | 8388608i64; power = power - 150i64; }
+    else if (size == 8i64) { int64:v = raw big(b, at, 7i64); power = v >> 44i64; if ((power == 0i64) || (power >= 2047i64)) { pass 0i64; } digits = ((v & 17592186044415i64) << 8i64) | (raw big(b, at + 7i64, 1i64)) | 4503599627370496i64; power = power - 1075i64; }
+    else { pass 0i64; }
+    // digits * 2^power, below 2^53 before
+    digits = digits * 1000i64;
+    if (power >= 0i64) { pass (is (power > 40i64) : FAR : (is (digits > (FAR >> power)) : FAR : digits << power)); }
+    if (power < -62i64) { pass 0i64; }
+    pass ((digits >> (-1i64 - power)) + 1i64) >> 1i64;
+};
+func:float_of = int64(fixed uint8[]:b, Element:within, int64:id, int64:usual) never fails { Element:e = raw part(b, within.body, within.body + within.size, id); pass (is (e.id == 0i64) : usual : raw thousandths(b, e.body, e.size)); };
+func:is_text = bool(fixed uint8[]:b, Element:e, fixed uint8[]:text) never fails {
+    int64:n = e.size;
+    while ((n > 0i64) && (b[e.body + n - 1i64] == 0u8)) decreases n { n = n - 1i64; }         // zeros behind it don't count
+    if (n != text.len) { pass false; }
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { if (b[e.body + i] != text[i]) { pass false; } i = i + 1i64; }
+    pass true;
+};
+func:says = bool(fixed uint8[]:b, Element:e, string:text) never fails { pass (raw is_text(b, e, string_bytes(text))); };
+
+// --- The file
+#[derive(Copy)]
+struct:MkvTrack = { int64:number; int64:strip_from; int64:strip_bytes; int64:usual_ns; int64:delay_ns; };
+pub struct:Mkv = {
+    VideoStatus:status;
+    List<MediaTrack>:tracks;
+    List<bool>:wanted;
+    buffer:head;                                // `Tracks`
+    int64:duration_us;
+    int64:scale;                                // nanoseconds
+    List<MkvTrack>:more;
+    int64:segment; int64:segment_stop;          // where it is; the end is FAR when nobody knows it
+    int64:first_cluster; int64:cues;            // or -1
+    bool:cues_read; bool:marks_done;
+    List<SeekMark>:marks;
+    int64:at;                                   // what is read next
+    int64:cluster_stop; int64:cluster_time; int64:cluster_at;       // stop is 0 outside of clusters, and -1 when nobody knows it
+    List<int64>:lace; int64:lace_next;          // the sizes of the packets that are in one block
+    MediaPacket:laced; int64:lace_ns; int64:lace_time;
+};
+pub func:no_mkv = Mkv(VideoStatus:s) never fails {
+    pass Mkv{ status: s, tracks: raw list_init::<MediaTrack>(2i64), wanted: raw list_init::<bool>(2i64), head: buffer_new(0i64), duration_us: 0i64, scale: 1000000i64, more: raw list_init::<MkvTrack>(2i64), segment: 0i64, segment_stop: 0i64,
+        first_cluster: -1i64, cues: -1i64, cues_read: false, marks_done: false, marks: raw list_init::<SeekMark>(8i64), at: 0i64, cluster_stop: 0i64, cluster_time: 0i64, cluster_at: 0i64, lace: raw list_init::<int64>(8i64), lace_next: 0i64,
+        laced: NO_PACKET, lace_ns: 0i64, lace_time: 0i64 };
+};
+func:cut_short = VideoStatus(ByteSource->:s) never fails { pass (is (s.failed) : VideoStatus.ReadError : VideoStatus.Damaged); };
+pub func:mkv_open = Mkv(ByteSource->:s) never fails {
+    Element:h = raw element_at(s, 0i64);
+    if (h.id != E_HEAD) { pass (raw no_mkv(is (s.failed) : VideoStatus.ReadError : VideoStatus.NotThis)); }
+    if ((h.size < 0i64) || (h.size > 4096i64)) { pass (raw no_mkv(VideoStatus.Damaged)); }
+    if (!(raw sees(s, 0i64, h.body + h.size))) { pass (raw no_mkv(raw cut_short(s))); }
+    Mkv:m = raw no_mkv(VideoStatus.Ok);
+    VideoStatus:known = raw look_at_head(s.held[0i64...s.count], Element{ id: E_HEAD, body: h.body - s.from, size: h.size });
+    if (known != VideoStatus.Ok) { pass (raw no_mkv(known)); }
+    // What comes before the segment
+    int64:at = h.body + h.size;
+    Element:g = raw element_at(s, at);
+    while ((g.id == 236i64) && (g.size >= 0i64)) decreases (FAR - at) { at = g.body + g.size; g = raw element_at(s, at); }
+    if (g.id != E_SEGMENT) { pass (raw no_mkv(raw cut_short(s))); }
+    m.segment = g.body;
+    m.segment_stop = is (g.size < 0i64) : FAR : g.body + g.size;
+    m.status = raw read_front(@m, s);
+    pass move(m);
+};
+func:look_at_head = VideoStatus(fixed uint8[]:b, Element:whole) never fails {
+    Element:kind = raw part(b, whole.body, whole.body + whole.size, 17026i64);                  // DocType
+    if (!((raw says(b, kind, "matroska")) || (raw says(b, kind, "webm")))) { pass VideoStatus.NotThis; }
+    if (((raw number_of(b, whole, 17138i64, 4i64)) > 4i64) || ((raw number_of(b, whole, 17139i64, 8i64)) > 8i64) || ((raw number_of(b, whole, 17029i64, 1i64)) > 4i64)) { pass VideoStatus.Unsupported; }
+    pass VideoStatus.Ok;
+};
+// Everything in front of the first cluster
+func:read_front = VideoStatus(Mkv->:m, ByteSource->:s) never fails {
+    int64:at = m.segment;
+    int64:info = -1i64; int64:tracks = -1i64;
+    while (at < m.segment_stop) decreases (m.segment_stop - at) {
+        Element:e = raw element_at(s, at);
+        if (e.id == 0i64) { break; }
+        if (e.id == E_CLUSTER) { m.first_cluster = at; break; }
+        if (e.size < 0i64) { pass VideoStatus.Damaged; }
+        if (e.id == E_CUES) { m.cues = at; }
+        if (e.id == E_SEEK_HEAD) {
+            if ((e.size <= 65536i64) && (raw sees(s, e.body, e.size))) {
+                fixed uint8[]:b = s.held[(e.body - s.from)...(e.body - s.from + e.size)];
+                int64:k = 0i64;
+                while (k < b.len) decreases (b.len - k) {
+                    Element:x = raw element_in(b, k, b.len);
+                    if ((x.id == 0i64) || (x.size < 0i64)) { break; }
+                    k = x.body + x.size;
+                    int64:which = raw number_of(b, x, 21419i64, 0i64);
+                    int64:place = m.segment + (raw number_of(b, x, 21420i64, 0i64));
+                    if (which == E_CUES) { m.cues = place; }
+                    if (which == E_TRACKS) { tracks = place; }
+                    if (which == E_INFO) { info = place; }
+                }
+            }
+        }
+        if (e.id == E_INFO) { info = -1i64; VideoStatus:t = raw read_info(m, s, at); if (t != VideoStatus.Ok) { pass t; } }
+        if ((e.id == E_TRACKS) && (m.tracks.count == 0i64)) { tracks = -1i64; VideoStatus:t = raw read_tracks(m, s, at); if (t != VideoStatus.Ok) { pass t; } }
+        at = e.body + e.size;
+    }
+    if (s.failed) { pass VideoStatus.ReadError; }
+    // A file may have them at its end
+    if ((m.tracks.count == 0i64) && (tracks >= 0i64)) {
+        if (!s.seekable) { pass VideoStatus.NeedsSeeking; }
+        if (info >= 0i64) { discard(raw read_info(m, s, info)); }
+        VideoStatus:t = raw read_tracks(m, s, tracks);
+        if (t != VideoStatus.Ok) { pass t; }
+    }
+    if (m.tracks.count == 0i64) { pass VideoStatus.Damaged; }
+    m.at = is (m.first_cluster >= 0i64) : m.first_cluster : m.segment_stop;
+    pass VideoStatus.Ok;
+};
+func:read_info = VideoStatus(Mkv->:m, ByteSource->:s, int64:at) never fails {
+    Element:e = raw element_at(s, at);
+    if ((e.id != E_INFO) || (e.size < 0i64) || (e.size > 1048576i64)) { pass VideoStatus.Damaged; }
+    if (!(raw sees(s, e.body, e.size))) { pass (raw cut_short(s)); }
+    fixed uint8[]:b = s.held[(e.body - s.from)...(e.body - s.from + e.size)];
+    Element:x = Element{ id: E_INFO, body: 0i64, size: e.size };
+    int64:scale = raw number_of(b, x, 2807729i64, 1000000i64);
+    if ((scale < 1i64) || (scale > 1000000000000i64)) { pass VideoStatus.Damaged; }
+    m.scale = scale;
+    int64:length = raw float_of(b, x, 17545i64, 0i64);
+    m.duration_us = is (length <= 0i64) : 0i64 : raw in_us(raw ns_of(m, length), 1000000000000i64);
+    pass VideoStatus.Ok;
+};
+// t of the units of the file in nanoseconds
+func:ns_of = int64(Mkv->:m, int64:t) never fails {
+    if (t < 0i64) { pass -(raw ns_of_more(m, -t)); }
+    pass (raw ns_of_more(m, t));
+};
+func:ns_of_more = int64(Mkv->:m, int64:t) never fails { pass (is (t > FAR / m.scale) : FAR : t * m.scale); };
+
+// --- Tracks
+func:read_tracks = VideoStatus(Mkv->:m, ByteSource->:s, int64:at) never fails {
+    Element:e = raw element_at(s, at);
+    if ((e.id != E_TRACKS) || (e.size < 0i64)) { pass VideoStatus.Damaged; }
+    if (e.size > LARGEST_PACKET) { pass VideoStatus.TooLarge; }
+    if (!(raw sees(s, e.body, e.size))) { pass (raw cut_short(s)); }
+    m.head = raw copy_of(s.held[(e.body - s.from)...(e.body - s.from + e.size)]);
+    int64:n = m.head.len;
+    fixed uint8[]:b = m.head[0i64...n];
+    int64:k = 0i64;
+    while (k < n) decreases (n - k) {
+        Element:x = raw element_in(b, k, n);
+        if ((x.id == 0i64) || (x.size < 0i64)) { break; }
+        k = x.body + x.size;
+        if (x.id != 174i64) { continue; }
+        if (m.tracks.count >= MOST_TRACKS) { pass VideoStatus.TooLarge; }
+        MediaTrack:t = raw no_track();
+        MkvTrack:q = MkvTrack{ number: raw number_of(b, x, 215i64, 0i64), strip_from: 0i64, strip_bytes: 0i64, usual_ns: 0i64, delay_ns: 0i64 };
+        t.status = raw read_track(b, x, @t, @q);
+        t.duration_us = m.duration_us;
+        drop list_push(@m.tracks, t);
+        drop list_push(@m.more, q);
+        drop list_push(@m.wanted, t.status == VideoStatus.Ok);
+    }
+    pass VideoStatus.Ok;
+};
+func:read_track = VideoStatus(fixed uint8[]:b, Element:x, MediaTrack->:t, MkvTrack->:q) never fails {
+    int64:stop = x.body + x.size;
+    t.id = q.number;
+    int64:type = raw number_of(b, x, 131i64, 0i64);
+    t.kind = is (type == 1i64) : TrackKind.Picture : (is (type == 2i64) : TrackKind.Sound : TrackKind.Other);
+    t.is_default = (raw number_of(b, x, 136i64, 1i64)) != 0i64;
+    Element:l = raw part(b, x.body, stop, 2274716i64);
+    if (l.size == 3i64) { t.language = raw big(b, l.body, 3i64); } else if (l.id == 0i64) { t.language = 6647399i64; }         // "eng", says the standard
+    if (t.language == 7695972i64) { t.language = 0i64; }                                                                        // "und"
+    q.usual_ns = raw number_of(b, x, 2352003i64, 0i64);
+    q.delay_ns = raw least(raw number_of(b, x, 22186i64, 0i64), 10000000000i64);
+    t.usual_us = raw in_us(q.usual_ns, 1000000000i64);
+    t.delay_us = raw in_us(q.delay_ns, 1000000000i64);
+    t.preroll_us = raw in_us(raw least(raw number_of(b, x, 22203i64, 0i64), 10000000000i64), 1000000000i64);
+    if (t.kind == TrackKind.Other) { pass VideoStatus.Unsupported; }
+    if (q.number == 0i64) { pass VideoStatus.Damaged; }
+    Element:codes = raw part(b, x.body, stop, 28032i64);
+    if (codes.id != 0i64) { VideoStatus:s = raw read_encodings(b, codes, q); if (s != VideoStatus.Ok) { pass s; } }
+    Element:p = raw part(b, x.body, stop, 25506i64);
+    t.private_from = p.body;
+    t.private_bytes = p.size;
+    Element:c = raw part(b, x.body, stop, 134i64);
+    if (t.kind == TrackKind.Picture) {
+        bool:needs = false;
+        if (raw says(b, c, "V_MPEG4/ISO/AVC")) { t.video = VideoCodec.H264; needs = true; }
+        else if (raw says(b, c, "V_MPEGH/ISO/HEVC")) { t.video = VideoCodec.Hevc; needs = true; }
+        else if (raw says(b, c, "V_AV1")) { t.video = VideoCodec.Av1; }
+        else if (raw says(b, c, "V_VP9")) { t.video = VideoCodec.Vp9; }
+        else if (raw says(b, c, "V_MJPEG")) { t.video = VideoCodec.Mjpeg; }
+        else if (raw says(b, c, "V_NPK/QOISTREAM/1")) { t.video = VideoCodec.QoiStream; }
+        else { pass VideoStatus.Unsupported; }
+        if (needs && (p.size < 7i64)) { pass VideoStatus.Damaged; }
+        pass (raw read_picture(b, raw part(b, x.body, stop, 224i64), t));
+    }
+    Element:a = raw part(b, x.body, stop, 225i64);
+    t.rate = (raw float_of(b, a, 181i64, 8000000i64)) / 1000i64;
+    t.channels = raw number_of(b, a, 159i64, 1i64);
+    t.bits = raw number_of(b, a, 25188i64, 0i64);
+    t.known_sound = true;
+    if (raw says(b, c, "A_OPUS")) { t.sound = AudioCodec.Opus; t.rate = 48000i64; }
+    else if (raw says(b, c, "A_FLAC")) { t.sound = AudioCodec.Flac; if (p.size < 38i64) { pass VideoStatus.Damaged; } }
+    else if (raw says(b, c, "A_AAC")) { t.sound = AudioCodec.AacLc; }
+    else if ((raw says(b, c, "A_PCM/INT/LIT")) && (t.bits == 8i64)) { t.sound = AudioCodec.PcmU8; }
+    else if ((raw says(b, c, "A_PCM/INT/LIT")) && (t.bits == 16i64)) { t.sound = AudioCodec.PcmS16; }
+    else if ((raw says(b, c, "A_PCM/INT/LIT")) && (t.bits == 24i64)) { t.sound = AudioCodec.PcmS24; }
+    else if ((raw says(b, c, "A_PCM/INT/LIT")) && (t.bits == 32i64)) { t.sound = AudioCodec.PcmS32; }
+    else if ((raw says(b, c, "A_PCM/FLOAT/IEEE")) && (t.bits == 32i64)) { t.sound = AudioCodec.PcmF32; }
+    else if ((raw says(b, c, "A_PCM/FLOAT/IEEE")) && (t.bits == 64i64)) { t.sound = AudioCodec.PcmF64; }
+    else { t.known_sound = false; pass VideoStatus.Unsupported; }
+    if ((t.channels < 1i64) || (t.channels > 255i64) || (t.rate < 1000i64) || (t.rate > 768000i64)) { pass VideoStatus.Damaged; }
+    pass VideoStatus.Ok;
+};
+// The same bytes at the beginning of every packet, which the file has only once. Nothing else is known here
+func:read_encodings = VideoStatus(fixed uint8[]:b, Element:codes, MkvTrack->:q) never fails {
+    int64:at = codes.body;
+    int64:stop = codes.body + codes.size;
+    while (at < stop) decreases (stop - at) {
+        Element:e = raw element_in(b, at, stop);
+        if ((e.id == 0i64) || (e.size < 0i64)) { pass VideoStatus.Damaged; }
+        at = e.body + e.size;
+        if (e.id != 25152i64) { continue; }
+        if ((raw number_of(b, e, 20531i64, 0i64)) != 0i64) { pass VideoStatus.Encrypted; }
+        if (((raw number_of(b, e, 20530i64, 1i64)) & 1i64) == 0i64) { continue; }               // it is for something else
+        Element:k = raw part(b, e.body, e.body + e.size, 20532i64);
+        if ((k.id == 0i64) || ((raw number_of(b, k, 16980i64, 0i64)) != 3i64) || (q.strip_bytes > 0i64)) { pass VideoStatus.Unsupported; }
+        Element:z = raw part(b, k.body, k.body + k.size, 16981i64);
+        q.strip_from = z.body;
+        q.strip_bytes = z.size;
+    }
+    pass VideoStatus.Ok;
+};
+func:read_picture = VideoStatus(fixed uint8[]:b, Element:v, MediaTrack->:t) never fails {
+    t.width = raw number_of(b, v, 176i64, 0i64);
+    t.height = raw number_of(b, v, 186i64, 0i64);
+    if ((t.width < 1i64) || (t.height < 1i64)) { pass VideoStatus.Damaged; }
+    if ((t.width > LARGEST_SIDE) || (t.height > LARGEST_SIDE)) { pass VideoStatus.TooLarge; }
+    int64:bottom = raw number_of(b, v, 21674i64, 0i64); int64:top = raw number_of(b, v, 21691i64, 0i64);
+    int64:left = raw number_of(b, v, 21708i64, 0i64); int64:right = raw number_of(b, v, 21725i64, 0i64);
+    if ((left < t.width) && (right < t.width - left) && (top < t.height) && (bottom < t.height - top)) { t.crop_left = left; t.crop_right = right; t.crop_top = top; t.crop_bottom = bottom; }
+    int64:w = t.width - t.crop_left - t.crop_right;
+    int64:h = t.height - t.crop_top - t.crop_bottom;
+    int64:dw = raw number_of(b, v, 21680i64, w);
+    int64:dh = raw number_of(b, v, 21690i64, h);
+    int64:measure = raw number_of(b, v, 21682i64, 0i64);
+    if ((measure <= 3i64) && (dw > 0i64) && (dh > 0i64) && (dw < 1000000000i64) && (dh < 1000000000i64)) {
+        int64:x = dw * h;
+        int64:y = dh * w;
+        int64:d = raw common(x, y);
+        drop set_aspect(t, x / d, y / d);
+    }
+    Element:c = raw part(b, v.body, v.body + v.size, 21936i64);
+    if (c.id != 0i64) { t.color = ColorInfo{ matrix: raw number_of(b, c, 21937i64, 2i64), primaries: raw number_of(b, c, 21947i64, 2i64), transfer: raw number_of(b, c, 21946i64, 2i64), full_range: (raw number_of(b, c, 21945i64, 0i64)) == 2i64 }; }
+    Element:r = raw part(b, v.body, v.body + v.size, 30320i64);
+    if (r.id != 0i64) { t.turn = raw quarter(b, raw part(b, r.body, r.body + r.size, 30325i64)); }
+    pass VideoStatus.Ok;
+};
+// ProjectionPoseRoll counts against the clock, as a floating point number whose sign is its first bit
+func:quarter = int64(fixed uint8[]:b, Element:e) never fails {
+    if (e.id == 0i64) { pass 0i64; }
+    bool:minus = (b[e.body] >= 128u8);
+    buffer:c = raw copy_of(b[(e.body)...(e.body + e.size)]);
+    if (e.size > 0i64) { c[0i64] = c[0i64] & 127u8; }
+    int64:v = ((raw thousandths(c[0i64...e.size], 0i64, e.size)) + 45000i64) / 90000i64;
+    int64:turns = (is (minus) : v : 4i64 - (v % 4i64)) % 4i64;
+    pass 90i64 * turns;
+};
+pub func:common = int64(int64:a, int64:b) pure never fails {
+    int64:x = is (a > 0i64) : a : 1i64;
+    int64:y = is (b > 0i64) : b : 1i64;
+    while (y > 0i64) decreases y { int64:r = x % y; x = y; y = r; }
+    pass x;
+};
+
+// --- Packets
+func:is_top = bool(int64:id) pure never fails { pass ((id == E_CLUSTER) || (id == E_CUES) || (id == E_TAGS) || (id == E_SEEK_HEAD) || (id == E_INFO) || (id == E_TRACKS) || (id == E_CHAPTERS) || (id == E_FILES)); };
+pub func:mkv_next = VideoStatus(Mkv->:m, ByteSource->:s, MediaPacket->:out) never fails {
+    if (m.status != VideoStatus.Ok) { pass m.status; }
+    if (m.lace_next < m.lace.count) { drop take_lace(m, out); pass VideoStatus.Ok; }
+    s.kept = -1i64;
+    while (m.at < m.segment_stop) decreases (m.segment_stop - m.at) {
+        int64:at = m.at;
+        if ((m.cluster_stop > 0i64) && (at >= m.cluster_stop)) { m.cluster_stop = 0i64; }
+        Element:e = raw element_at(s, at);
+        if (s.failed) { pass VideoStatus.ReadError; }
+        if (e.id == 0i64) {
+            // The end, or something that isn't an element
+            if (!(raw sees(s, at, 2i64))) { pass VideoStatus.End; }
+            m.at = raw next_cluster(s, at + 1i64, m.segment_stop);
+            m.cluster_stop = 0i64;
+            continue;
+        }
+        if (e.id == E_HEAD) { pass VideoStatus.End; }               // another file behind this one
+        bool:top = raw is_top(e.id);
+        if (top) { m.cluster_stop = 0i64; }
+        if (e.id == E_CLUSTER) {
+            m.cluster_at = at;
+            m.cluster_stop = is (e.size < 0i64) : -1i64 : e.body + e.size;
+            m.cluster_time = 0i64;
+            m.at = e.body;
+            continue;
+        }
+        if ((e.size < 0i64) || (e.size > FAR - e.body)) { m.at = raw next_cluster(s, at + 1i64, m.segment_stop); m.cluster_stop = 0i64; continue; }
+        m.at = e.body + e.size;
+        if (m.cluster_stop == 0i64) { continue; }
+        if (e.id == E_TIME) {
+            int64:n = raw source_has(s, e.body, raw least(e.size, 8i64));
+            m.cluster_time = raw big(s.held[0i64...s.count], e.body - s.from, n);
+            if ((m.cluster_time < 0i64) || (m.cluster_time > FAR)) { m.cluster_time = FAR; }
+        }
+        if (e.id == E_SIMPLE) { if (raw read_block(m, s, e, NO_ELEMENT)) { drop take_lace(m, out); pass VideoStatus.Ok; } }
+        if (e.id == E_GROUP) {
+            // From a pipe all of it has to be here, for its bytes can't be had again
+            if (!s.seekable) { s.kept = e.body; if ((e.size > LARGEST_PACKET) || (!(raw sees(s, e.body, e.size)))) { continue; } }
+            Element:k = raw child_at(s, e, E_BLOCK);
+            if (k.id != 0i64) { if (raw read_block(m, s, k, e)) { drop take_lace(m, out); pass VideoStatus.Ok; } }
+        }
+    }
+    pass VideoStatus.End;
+};
+func:child_at = Element(ByteSource->:s, Element:within, int64:id) never fails {
+    int64:at = within.body;
+    int64:stop = within.body + within.size;
+    while (at < stop) decreases (stop - at) {
+        Element:e = raw element_at(s, at);
+        if ((e.id == 0i64) || (e.size < 0i64) || (e.size > stop - e.body)) { pass NO_ELEMENT; }
+        if (e.id == id) { pass e; }
+        at = e.body + e.size;
+    }
+    pass NO_ELEMENT;
+};
+// The next four bytes that are a cluster's number
+func:next_cluster = int64(ByteSource->:s, int64:from, int64:stop) never fails {
+    int64:at = from;
+    while (at < stop) decreases (stop - at) {
+        int64:n = raw source_has(s, at, 4096i64);
+        if (n < 4i64) { pass stop; }
+        fixed uint8[]:b = s.held[(at - s.from)...(at - s.from + n)];
+        int64:i = 0i64;
+        while (i + 4i64 <= n) decreases (n - i) {
+            if (b[i] == 31u8) { if ((raw big(b, i, 4i64)) == E_CLUSTER) { pass at + i; } }
+            i = i + 1i64;
+        }
+        at = at + n - 3i64;
+    }
+    pass stop;
+};
+#[derive(Copy)]
+struct:BlockHead = { int64:track; int64:bytes; int64:time; int64:flags; };      // bytes is 0 when there is none
+func:block_head = BlockHead(fixed uint8[]:h) never fails {
+    BlockHead:q = BlockHead{ track: 0i64, bytes: 0i64, time: 0i64, flags: 0i64 };
+    Vint:track = raw vint_at(h, 0i64, 8i64, false);
+    if ((track.value < 1i64) || (track.bytes + 3i64 > h.len)) { pass q; }
+    q.track = track.value;
+    q.bytes = track.bytes + 3i64;
+    int64:time = raw big(h, track.bytes, 2i64);
+    q.time = is (time >= 32768i64) : time - 65536i64 : time;
+    q.flags = raw big(h, track.bytes + 2i64, 1i64);
+    pass q;
+};
+// What a block has: one packet, or several of the same track. False when nobody wants them
+func:read_block = bool(Mkv->:m, ByteSource->:s, Element:e, Element:group) never fails {
+    int64:n = raw source_has(s, e.body, raw least(e.size, 16i64));
+    if (n < 4i64) { pass false; }
+    BlockHead:h = raw block_head(s.held[(e.body - s.from)...(e.body - s.from + n)]);
+    if (h.bytes == 0i64) { pass false; }
+    int64:i = 0i64;
+    while (i < m.more.count) decreases (m.more.count - i) { if ((m.more[i]).number == h.track) { break; } i = i + 1i64; }
+    if (i >= m.more.count) { pass false; }
+    if (!(m.wanted[i])) { pass false; }
+    MkvTrack:q = m.more[i];
+    MediaPacket:p = NO_PACKET;
+    p.track = i;
+    p.head_from = q.strip_from;
+    p.head_bytes = q.strip_bytes;
+    p.key = (h.flags & 128i64) != 0i64;
+    m.lace_time = (raw ns_of(m, m.cluster_time + h.time)) - q.delay_ns;
+    m.lace_ns = q.usual_ns;
+    int64:at = e.body + h.bytes;
+    int64:stop = e.body + e.size;
+    if (!(raw read_lace(m, s, (h.flags >> 1i64) & 3i64, at, stop, @p))) { pass false; }
+    if (group.id != 0i64) {
+        p.key = ((raw child_at(s, group, E_REFERENCE)).id == 0i64);
+        Element:d = raw child_at(s, group, E_DURATION);
+        if (d.id != 0i64) { m.lace_ns = (raw ns_of(m, raw value_at(s, d, false))) / m.lace.count; }
+        Element:x = raw child_at(s, group, E_DISCARD);
+        if (x.id != 0i64) { p.discard_us = raw in_us(raw most(raw value_at(s, x, true), 0i64), 1000000000i64); }
+    }
+    m.laced = p;
+    m.lace_next = 0i64;
+    pass true;
+};
+func:value_at = int64(ByteSource->:s, Element:e, bool:with_sign) never fails {
+    int64:n = raw source_has(s, e.body, raw least(e.size, 8i64));
+    if (n != e.size) { pass 0i64; }
+    Element:x = Element{ id: e.id, body: e.body - s.from, size: n };
+    pass (is (with_sign) : raw signed_in(s.held[0i64...s.count], x) : raw number_in(s.held[0i64...s.count], x));
+};
+// The sizes of the packets in a block, and where the first one is. `how`: 0 is one packet, 1 as in Ogg, 2 all of the same size, 3 each as the difference to the one before
+func:read_lace = bool(Mkv->:m, ByteSource->:s, int64:how, int64:from, int64:stop, MediaPacket->:p) never fails {
+    drop list_clear(@m.lace);
+    m.lace_next = 0i64;
+    p.from = from;
+    if (stop - from > LARGEST_PACKET) { pass false; }
+    if (how == 0i64) { drop list_push(@m.lace, stop - from); pass true; }
+    int64:size = stop - from;
+    if ((size < 1i64) || (!(raw sees(s, from, size)))) { pass false; }
+    fixed uint8[]:b = s.held[(from - s.from)...(from - s.from + size)];
+    int64:count = (b[0i64] => int64) + 1i64;
+    int64:at = 1i64;
+    int64:sum = 0i64;
+    int64:before = 0i64;
+    int64:i = 0i64;
+    if (how == 2i64) {
+        if (((size - 1i64) % count) != 0i64) { pass false; }
+        while (i < count) decreases (count - i) { drop list_push(@m.lace, (size - 1i64) / count); i = i + 1i64; }
+        p.from = from + 1i64;
+        pass true;
+    }
+    while (i < count - 1i64) decreases (count - 1i64 - i) {
+        int64:v = 0i64;
+        if (how == 1i64) {
+            int64:x = 255i64;
+            while ((x == 255i64) && (at < size)) decreases (size - at) { x = b[at] => int64; v = v + x; at = at + 1i64; }
+            if (x == 255i64) { drop list_clear(@m.lace); pass false; }
+        }
+        else {
+            Vint:x = raw vint_at(b, at, 8i64, false);
+            if ((x.bytes == 0i64) || (x.value < 0i64)) { drop list_clear(@m.lace); pass false; }
+            at = at + x.bytes;
+            v = is (i == 0i64) : x.value : before + x.value - ((1i64 << ((7i64 * x.bytes) - 1i64)) - 1i64);
+        }
+        if ((v < 0i64) || (v > size - sum)) { drop list_clear(@m.lace); pass false; }
+        sum = sum + v;
+        before = v;
+        drop list_push(@m.lace, v);
+        i = i + 1i64;
+    }
+    if (sum > size - at) { drop list_clear(@m.lace); pass false; }
+    drop list_push(@m.lace, size - at - sum);
+    p.from = from + at;
+    pass true;
+};
+func:take_lace = NIL(Mkv->:m, MediaPacket->:out) never fails {
+    MediaPacket:p = m.laced;
+    int64:k = m.lace_next;
+    p.bytes = m.lace[k];
+    p.duration_us = raw in_us(m.lace_ns, 1000000000i64);
+    // Of the others nobody knows the time when nobody knows how long the first one lasts
+    p.pts_us = is ((k > 0i64) && (m.lace_ns == 0i64)) : NO_TIME : raw in_us(m.lace_time + (k * (raw least(m.lace_ns, 1000000000000i64))), 1000000000i64);
+    p.dts_us = p.pts_us;
+    if (k + 1i64 < m.lace.count) { p.discard_us = 0i64; }
+    m.lace_next = k + 1i64;
+    MediaPacket:next = m.laced;
+    next.from = next.from + p.bytes;
+    m.laced = next;
+    <-out = p;
+    pass NIL;
+};
+
+// --- Going somewhere else
+pub func:mkv_start_at = NIL(Mkv->:m, int64:place) never fails { m.at = place; m.cluster_stop = 0i64; drop list_clear(@m.lace); m.lace_next = 0i64; pass NIL; };
+// Clusters that are known, so that the last of them is behind time t, or there are no more. From the index of the file, when it has one that is right, or else from the clusters themselves.
+pub func:mkv_know = NIL(Mkv->:m, ByteSource->:s, int64:t) never fails {
+    if (!m.cues_read) { m.cues_read = true; if (raw read_cues(m, s)) { m.marks_done = true; } else { drop list_clear(@m.marks); } }
+    if (m.marks_done || (m.first_cluster < 0i64)) { pass NIL; }
+    int64:at = m.first_cluster;
+    int64:n = m.marks.count;
+    if (n > 0i64) { if ((m.marks[n - 1i64]).time_us > t) { pass NIL; } at = raw after_cluster(m, s, (m.marks[n - 1i64]).place); }
+    while (at < m.segment_stop) decreases (m.segment_stop - at) {
+        Element:e = raw element_at(s, at);
+        if (e.id == 0i64) { if (!(raw sees(s, at, 2i64))) { break; } at = raw next_cluster(s, at + 1i64, m.segment_stop); continue; }
+        if (e.id == E_HEAD) { break; }
+        if (e.id != E_CLUSTER) { if (e.size < 0i64) { at = raw next_cluster(s, at + 1i64, m.segment_stop); } else { at = raw least(m.segment_stop, e.body + e.size); } continue; }
+        Element:x = raw child_at(s, Element{ id: E_CLUSTER, body: e.body, size: is (e.size < 0i64) : 64i64 : raw least(e.size, 64i64) }, E_TIME);
+        int64:time = is (x.id == 0i64) : 0i64 : raw in_us(raw ns_of(m, raw value_at(s, x, false)), 1000000000i64);
+        drop list_push(@m.marks, SeekMark{ time_us: time, place: at });
+        if (time > t) { pass NIL; }
+        at = raw after_cluster(m, s, at);
+    }
+    m.marks_done = true;
+    pass NIL;
+};
+func:after_cluster = int64(Mkv->:m, ByteSource->:s, int64:place) never fails {
+    Element:e = raw element_at(s, place);
+    if (e.size >= 0i64) { pass raw least(m.segment_stop, e.body + e.size); }
+    int64:at = e.body;
+    while (at < m.segment_stop) decreases (m.segment_stop - at) {
+        Element:x = raw element_at(s, at);
+        if ((x.id == 0i64) || (x.size < 0i64) || (raw is_top(x.id)) || (x.id == E_HEAD)) { pass at; }
+        at = raw least(m.segment_stop, x.body + x.size);
+    }
+    pass at;
+};
+func:read_cues = bool(Mkv->:m, ByteSource->:s) never fails {
+    if (m.cues < 0i64) { pass false; }
+    Element:e = raw element_at(s, m.cues);
+    if ((e.id != E_CUES) || (e.size < 0i64) || (e.size > LARGEST_PACKET)) { pass false; }
+    if (!(raw sees(s, e.body, e.size))) { pass false; }
+    buffer:all = raw copy_of(s.held[(e.body - s.from)...(e.body - s.from + e.size)]);
+    fixed uint8[]:b = all[0i64...e.size];
+    // Only those of a track that is wanted, and of pictures when there are some
+    int64:number = -1i64;
+    int64:i = 0i64;
+    while (i < m.tracks.count) decreases (m.tracks.count - i) { if ((m.wanted[i]) && ((number < 0i64) || ((m.tracks[i]).kind == TrackKind.Picture))) { number = (m.more[i]).number; if ((m.tracks[i]).kind == TrackKind.Picture) { break; } } i = i + 1i64; }
+    int64:at = 0i64;
+    int64:before = -1i64;
+    while (at < b.len) decreases (b.len - at) {
+        Element:p = raw element_in(b, at, b.len);
+        if ((p.id == 0i64) || (p.size < 0i64)) { break; }
+        at = p.body + p.size;
+        if (p.id != 187i64) { continue; }
+        int64:time = raw number_of(b, p, 179i64, 0i64);
+        int64:k = p.body;
+        while (k < at) decreases (at - k) {
+            Element:x = raw element_in(b, k, at);
+            if ((x.id == 0i64) || (x.size < 0i64)) { break; }
+            k = x.body + x.size;
+            if (x.id != 183i64) { continue; }
+            if ((raw number_of(b, x, 247i64, 0i64)) != number) { continue; }
+            int64:place = m.segment + (raw number_of(b, x, 241i64, 0i64));
+            if ((place <= before) || (place >= m.segment_stop)) { if (place == before) { continue; } pass false; }
+            before = place;
+            drop list_push(@m.marks, SeekMark{ time_us: raw in_us(raw ns_of(m, time), 1000000000i64), place: place });
+        }
+    }
+    // An index that names a place where no cluster is, is for another file
+    int64:n = m.marks.count;
+    if (n == 0i64) { pass false; }
+    if (((raw element_at(s, (m.marks[0i64]).place)).id != E_CLUSTER) || ((raw element_at(s, (m.marks[n - 1i64]).place)).id != E_CLUSTER)) { pass false; }
+    if ((m.marks[0i64]).place > m.first_cluster) { if (m.first_cluster >= 0i64) { drop list_insert(@m.marks, 0i64, SeekMark{ time_us: 0i64, place: m.first_cluster }); } }
+    pass true;
+};

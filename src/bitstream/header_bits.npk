@@ -1,0 +1,191 @@
+mod:header_bits;
+
+// The bits of headers, the highest of each byte first. Behind the end there are zeros, and `bad` says that some were read, or that something was read that can't be.
+use "../contracts/video_types.npk".*;
+
+pub struct:HeaderBits = {
+    List<uint8>:bytes;                          // for H.264 and HEVC without the bytes that keep start codes apart
+    int64:at; int64:stop;                       // in bits
+    bool:bad;
+    bool:noting; List<int64>:noted;             // for tests: everything that was read
+};
+pub func:header_bits = HeaderBits() never fails { pass HeaderBits{ bytes: raw list_init::<uint8>(256i64), at: 0i64, stop: 0i64, bad: false, noting: false, noted: raw list_init::<int64>(8i64) }; };
+fixed int64:HEADER_BYTES = 4096i64;             // no header of a picture is longer
+pub fixed int64:NEW_UNIT = -4611686018427387904i64;     // is noted where something new begins
+pub func:bits_of = NIL(HeaderBits->:r, fixed uint8[]:b) never fails {
+    drop list_clear(@r.bytes);
+    int64:n = raw least(b.len, HEADER_BYTES);
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) { drop list_push(@r.bytes, b[i]); i = i + 1i64; }
+    r.at = 0i64; r.stop = 8i64 * n; r.bad = false;
+    drop note(r, NEW_UNIT);
+    pass NIL;
+};
+// A NAL unit: two zeros and a 3 mean two zeros
+pub func:bits_of_nal = NIL(HeaderBits->:r, fixed uint8[]:b) never fails {
+    drop list_clear(@r.bytes);
+    int64:zeros = 0i64;
+    int64:i = 0i64;
+    while ((i < b.len) && (r.bytes.count < HEADER_BYTES)) decreases (b.len - i) {
+        uint8:v = b[i];
+        i = i + 1i64;
+        if ((zeros >= 2i64) && (v == 3u8)) { zeros = 0i64; continue; }
+        zeros = is (v == 0u8) : zeros + 1i64 : 0i64;
+        drop list_push(@r.bytes, v);
+    }
+    r.at = 0i64; r.stop = 8i64 * r.bytes.count; r.bad = false;
+    drop note(r, NEW_UNIT);
+    pass NIL;
+};
+func:peek_bits = int64(HeaderBits->:r, int64:n) never fails {
+    int64:v = 0i64;
+    int64:left = n;
+    int64:at = r.at;
+    while (left > 0i64) decreases left {
+        int64:k = at >> 3i64;
+        int64:there = 8i64 - (at & 7i64);
+        int64:take = is (there < left) : there : left;
+        int64:x = is ((k >= 0i64) && (k < r.bytes.count)) : r.bytes[k] => int64 : 0i64;
+        v = (v << take) | ((x >> (there - take)) & ((1i64 << take) - 1i64));
+        at = at + take;
+        left = left - take;
+    }
+    pass v;
+};
+pub func:note = NIL(HeaderBits->:r, int64:v) never fails { if (r.noting) { drop list_push(@r.noted, v); } pass NIL; };
+// The next n bits, 0 to 56, as a number
+func:take = int64(HeaderBits->:r, int64:n) never fails {
+    if ((n < 0i64) || (n > 56i64)) { r.bad = true; pass 0i64; }
+    int64:v = raw peek_bits(r, n);
+    r.at = r.at + n;
+    if (r.at > r.stop) { r.bad = true; r.at = r.stop; }
+    pass v;
+};
+pub func:u = int64(HeaderBits->:r, int64:n) never fails { int64:v = raw take(r, n); drop note(r, v); pass v; };
+pub func:flag = bool(HeaderBits->:r) never fails { pass (raw u(r, 1i64)) != 0i64; };
+// The same when `there`, or else a value that nobody has written
+pub func:u_if = int64(HeaderBits->:r, bool:there, int64:n, int64:usual) never fails { pass (is (there) : raw u(r, n) : usual); };
+pub func:flag_if = bool(HeaderBits->:r, bool:there, bool:usual) never fails { pass (is (there) : raw flag(r) : usual); };
+// Numbers of Exp-Golomb: as many zeros as there are bits behind the next one
+func:golomb = int64(HeaderBits->:r) never fails {
+    int64:zeros = 0i64;
+    while (zeros < 33i64) decreases (33i64 - zeros) { if ((raw peek_bits(r, 1i64)) != 0i64) { break; } zeros = zeros + 1i64; r.at = r.at + 1i64; if (r.at >= r.stop) { r.bad = true; r.at = r.stop; pass 0i64; } }
+    if (zeros > 32i64) { r.bad = true; pass 0i64; }
+    int64:v = raw peek_bits(r, zeros + 1i64);
+    r.at = r.at + zeros + 1i64;
+    if (r.at > r.stop) { r.bad = true; r.at = r.stop; }
+    pass v - 1i64;
+};
+// One without a sign. More than `highest` is none that can be
+pub func:ue = int64(HeaderBits->:r, int64:highest) never fails {
+    int64:v = raw golomb(r);
+    drop note(r, v);
+    if (v > highest) { r.bad = true; pass 0i64; }
+    pass v;
+};
+pub func:se = int64(HeaderBits->:r, int64:lowest, int64:highest) never fails {
+    int64:k = raw golomb(r);
+    int64:v = is ((k & 1i64) != 0i64) : (k + 1i64) >> 1i64 : -(k >> 1i64);
+    drop note(r, v);
+    if ((v < lowest) || (v > highest)) { r.bad = true; pass 0i64; }
+    pass v;
+};
+// What only AV1 and VP9 have: a number with a sign in its highest bit; one below n, in as few bits as it takes; bytes of 7 bits, the lowest first; and as many ones as there are, up to some number
+pub func:su = int64(HeaderBits->:r, int64:n) never fails { int64:v = raw take(r, n); if ((v >> (n - 1i64)) != 0i64) { v = v - (1i64 << n); } drop note(r, v); pass v; };
+pub func:sign_last = int64(HeaderBits->:r, int64:n) never fails { int64:v = raw take(r, n); if ((raw take(r, 1i64)) != 0i64) { v = -v; } drop note(r, v); pass v; };         // VP9 has the sign behind the number
+func:take_below = int64(HeaderBits->:r, int64:n) never fails {
+    int64:w = 0i64;
+    while ((w < 33i64) && ((n >> w) != 0i64)) decreases (33i64 - w) { w = w + 1i64; }
+    if (w == 0i64) { r.bad = true; pass 0i64; }
+    int64:m = (1i64 << w) - n;
+    int64:v = raw take(r, w - 1i64);
+    if (v >= m) { v = (v << 1i64) - m + (raw take(r, 1i64)); }
+    pass v;
+};
+pub func:ns = int64(HeaderBits->:r, int64:n) never fails { int64:v = raw take_below(r, n); drop note(r, v); pass v; };
+// Numbers below n, in groups that grow: 8, 8, 16, 32, ...
+pub func:subexp = int64(HeaderBits->:r, int64:n) never fails {
+    int64:from = 0i64;
+    int64:size = 8i64;
+    int64:k = 0i64;
+    while (k < 30i64) decreases (30i64 - k) {
+        if (n <= from + (3i64 * size)) { drop note(r, k); from = from + (raw ns(r, n - from)); break; }
+        if ((raw take(r, 1i64)) == 0i64) { drop note(r, k); from = from + (raw u(r, is (k == 0i64) : 3i64 : k + 2i64)); break; }
+        from = from + size;
+        if (k > 0i64) { size = 2i64 * size; }
+        k = k + 1i64;
+    }
+    drop note(r, from);
+    pass from;
+};
+pub func:leb128 = int64(HeaderBits->:r) never fails {
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { int64:b = raw take(r, 8i64); v = v | ((b & 127i64) << (7i64 * i)); i = i + 1i64; if (b < 128i64) { break; } }
+    if (v > 4294967295i64) { r.bad = true; v = 0i64; }
+    drop note(r, v);
+    pass v;
+};
+pub func:ones = int64(HeaderBits->:r, int64:lowest, int64:highest) never fails {
+    int64:v = lowest;
+    while (v < highest) decreases (highest - v) { if ((raw take(r, 1i64)) == 0i64) { break; } v = v + 1i64; }
+    drop note(r, v);
+    pass v;
+};
+// Bits that nobody here needs
+pub fixed int64:NOT_READ = -4611686018427387903i64;
+pub func:skip = NIL(HeaderBits->:r, int64:n) never fails {
+    r.at = r.at + n;
+    if (r.at > r.stop) { r.bad = true; r.at = r.stop; }
+    if (r.noting) { drop list_push(@r.noted, NOT_READ); drop list_push(@r.noted, n); }
+    pass NIL;
+};
+// Whether something comes before the one that ends a NAL unit, behind which there are only zeros
+pub func:more_data = bool(HeaderBits->:r) never fails {
+    int64:n = r.bytes.count;
+    while (n > 0i64) decreases n { if (r.bytes[n - 1i64] != 0u8) { break; } n = n - 1i64; }
+    if (n == 0i64) { pass false; }
+    int64:x = r.bytes[n - 1i64] => int64;
+    int64:tail = 0i64;
+    while ((x & 1i64) == 0i64) decreases (8i64 - tail) { x = x >> 1i64; tail = tail + 1i64; if (tail >= 8i64) { break; } }
+    pass r.at < (8i64 * n) - tail - 1i64;
+};
+// How many bits a number below n has
+pub func:bits_for = int64(int64:n) pure never fails {
+    int64:k = 0i64;
+    while ((k < 32i64) && ((1i64 << k) < n)) decreases (32i64 - k) { k = k + 1i64; }
+    pass k;
+};
+
+// --- NAL units in a packet, each behind its length
+#[derive(Copy)]
+pub struct:NalAt = { int64:from; int64:stop; };         // from is -1 when there is none any more, and -2 when what is there isn't one
+pub func:nal_at = NalAt(fixed uint8[]:b, int64:at, int64:length_bytes) never fails {
+    if (at >= b.len) { pass NalAt{ from: -1i64, stop: -1i64 }; }
+    if (at > b.len - length_bytes) { pass NalAt{ from: -2i64, stop: -2i64 }; }
+    int64:n = 0i64;
+    int64:i = 0i64;
+    while (i < length_bytes) decreases (length_bytes - i) { n = (n << 8i64) | (b[at + i] => int64); i = i + 1i64; }
+    int64:from = at + length_bytes;
+    if (n > b.len - from) { pass NalAt{ from: -2i64, stop: -2i64 }; }
+    pass NalAt{ from: from, stop: from + n };
+};
+// Puts one of them behind what is in `out`, with the start code that a decoder looks for. Where it begins comes back
+pub func:add_nal = int64(List<uint8>->:out, fixed uint8[]:b) never fails {
+    int64:at = (<-out).count;
+    drop list_reserve(out, at + b.len + 3i64);
+    drop list_push(out, 0u8); drop list_push(out, 0u8); drop list_push(out, 1u8);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { drop list_push(out, b[i]); i = i + 1i64; }
+    pass at;
+};
+
+// The shapes of pixels that have a number of their own
+pub func:aspect_of = int64(int64:n) pure never fails {
+    pick (n) { (2i64) { pass 786443i64; }, (3i64) { pass 655371i64; }, (4i64) { pass 1048587i64; }, (5i64) { pass 2621473i64; }, (6i64) { pass 1572875i64; }, (7i64) { pass 1310731i64; }, (8i64) { pass 2097163i64; }, (9i64) { pass 5242913i64; },
+        (10i64) { pass 1179659i64; }, (11i64) { pass 983051i64; }, (12i64) { pass 4194337i64; }, (13i64) { pass 10485859i64; }, (14i64) { pass 262147i64; }, (15i64) { pass 196610i64; }, (16i64) { pass 131073i64; }, (*) { pass 65537i64; } }
+};
+
+pub fixed int64:SLOT_COUNT = 17i64;             // as many pictures as can be referred to, and the one that is decoded
+pub func:in_32 = int64(int64:v) pure never fails { pass raw between(v, -2147483648i64, 2147483647i64); };
+pub func:floor_rest = int64(int64:a, int64:b) pure never fails { pass a - (b * (raw floor_of(a, b))); };

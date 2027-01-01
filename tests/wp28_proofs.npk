@@ -1,0 +1,133 @@
+mod:wp28_proofs;
+
+// What NIKOS proves, for any bytes and any numbers: that no memory outside of what there is is read or written, that nothing is divided by zero, and that no number wraps around where it mustn't.
+use "../src/contracts/video_types.npk".*;
+use "../src/bitstream/header_bits.npk".*;
+use "../src/demux/mp4.npk".{Box, box_at, child, big};
+use "../src/demux/matroska.npk".{Vint, vint_at, thousandths};
+use "../src/play/clock.npk".*;
+use "../src/play/order.npk".*;
+use "../src/play/recovery.npk".*;
+use "../src/play/film_memory.npk".{slot_word, place_word};
+use "../src/pixels/scale.npk".{ShownSize, shown_size};
+use "./veil.npk".*;
+
+use "../src/bitstream/av1.npk".{log2_of, even_tiles};
+
+// CVE-2026-97575 was a picture cut into more tiles than there was room for
+pub func:proof_tiles = int32() never fails {
+    int64[65]:starts = [];
+    int64:shift = raw veil_int(4i64, 4i64, 5i64);
+    int64:blocks = raw veil_int(1i64, 1i64, 1024i64);
+    int64:n = raw even_tiles(@starts, blocks, raw veil_int(0i64, 0i64, 6i64), shift, raw veil_int(0i64, 0i64, 16384i64));
+    int64:k = raw log2_of(raw veil_int(1i64, 1i64, 64i64), raw veil_int(1i64, 0i64, 1048576i64));
+    if ((n == 65i64) && (k == 33i64)) { pass 1i32; }
+    pass 0i32;
+};
+func:veil_flag = bool() never fails { pass (raw veil_int(0i64, 0i64, 1i64)) == 1i64; };
+pub func:proof_order = int32() never fails {
+    PictureOrder:o = raw picture_order(raw veil_any(2i64));
+    int64:i = 0i64;
+    while (i < 40i64) decreases (40i64 - i) {
+        bool:taken = raw order_put(@o, raw veil_any(i), raw veil_any(0i64), i);
+        if (raw order_due(@o, !taken)) { WaitingPicture:p = raw order_take(@o); if (p.picture == 77i64) { pass 1i32; } }
+        i = i + 1i64;
+    }
+    pass 0i32;
+};
+pub func:proof_clock = int32() never fails {
+    FilmClock:c = raw film_clock();
+    c.at_us = raw veil_any(0i64);
+    c.since_us = raw veil_any(0i64);
+    c.seen_us = raw veil_any(0i64);
+    c.playing = raw veil_flag(); c.held = raw veil_flag(); c.seen = raw veil_flag(); c.by_sound = raw veil_flag();
+    VideoTick:t = VideoTick{ now_us: raw veil_any(1i64), shown_at_us: raw veil_any(2i64), refresh_us: raw veil_any(16667i64), heard: raw veil_flag(), heard_us: raw veil_any(3i64) };
+    int64:at = raw clock_turn(@c, @t, raw veil_flag());
+    drop clock_play(@c, raw veil_flag(), raw veil_any(5i64));
+    bool:due = raw is_due(raw veil_any(6i64), at, t.refresh_us);
+    SyncMetrics:m = NO_METRICS;
+    drop note_shown(@m, raw veil_any(7i64), at);
+    drop clock_jump(@c, raw veil_any(8i64), raw veil_any(9i64));
+    int64:again = raw clock_at(c, raw veil_any(10i64));
+    if (due && (m.shown == 2i64) && (again == 3i64)) { pass 1i32; }
+    pass 0i32;
+};
+func:any_event = DecodeEvent(int64:n) never fails {
+    pick (n) {
+        (0i64) { pass DecodeEvent.DecoderThere; }, (1i64) { pass DecodeEvent.DecoderUnfit; }, (2i64) { pass DecodeEvent.DecoderLost; }, (3i64) { pass DecodeEvent.DecoderGone; }, (4i64) { pass DecodeEvent.SessionMade; },
+        (5i64) { pass DecodeEvent.SessionRefused; }, (6i64) { pass DecodeEvent.PictureDecoded; }, (7i64) { pass DecodeEvent.PictureShown; }, (8i64) { pass DecodeEvent.Waited; }, (*) { pass DecodeEvent.AllShown; }
+    }
+};
+pub func:proof_recovery = int32() never fails {
+    Recovery:r = raw recovery();
+    int64:i = 0i64;
+    int64:sessions = 0i64;
+    while (i < 1000i64) decreases (1000i64 - i) { if ((raw recover(@r, raw any_event(raw veil_int(0i64, 0i64, 9i64)))) == DecodeAction.MakeSession) { sessions = sessions + 1i64; } i = i + 1i64; }
+    if (sessions == 1001i64) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_boxes = int32() never fails {
+    uint8[64]:b = [];
+    drop veil_bytes(b[0i64...64i64]);
+    Box:x = raw box_at(b[0i64...64i64], raw veil_any(0i64), raw veil_any(64i64));
+    Box:y = raw child(b[0i64...64i64], x.body, x.stop, raw veil_any(1i64));
+    int64:n = raw big(b[0i64...64i64], raw veil_any(3i64), 8i64);
+    if ((y.stop == 65i64) && (n == 3i64)) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_elements = int32() never fails {
+    uint8[64]:b = [];
+    drop veil_bytes(b[0i64...64i64]);
+    Vint:v = raw vint_at(b[0i64...64i64], raw veil_any(0i64), raw veil_int(8i64, 1i64, 8i64), raw veil_flag());
+    int64:n = raw thousandths(b[0i64...64i64], raw veil_int(3i64, 0i64, 64i64), raw veil_any(4i64));
+    if ((v.bytes == 9i64) && (n == 3i64)) { pass 1i32; }
+    pass 0i32;
+};
+pub func:proof_units = int32() never fails {
+    uint8[64]:b = [];
+    drop veil_bytes(b[0i64...64i64]);
+    int64:at = 0i64;
+    int64:left = 64i64;
+    while (left > 0i64) decreases left {
+        left = left - 1i64;
+        NalAt:n = raw nal_at(b[0i64...64i64], at, raw veil_int(4i64, 1i64, 4i64));
+        if (n.from < 0i64) { break; }
+        fixed uint8[]:u = b[n.from...n.stop];
+        if (u.len == 65i64) { pass 1i32; }
+        at = n.stop;
+    }
+    pass 0i32;
+};
+pub func:proof_numbers = int32() never fails {
+    int64:a = raw in_us(raw veil_any(1i64), raw veil_any(90000i64));
+    int64:b = raw floor_of(raw veil_any(1i64), raw most(raw veil_any(7i64), 1i64));
+    int64:c = raw machine_time(raw veil_any(1i64));
+    int64:d = (raw slot_word(raw veil_any(1i64), 3i64)) + (raw place_word(raw veil_any(1i64), 1i64));
+    ShownSize:s = raw shown_size(raw veil_any(1920i64), raw veil_any(1080i64), raw veil_any(1i64), raw veil_any(1i64), raw veil_any(90i64), raw veil_any(0i64), raw veil_any(0i64));
+    if ((a == 1i64) && (b == 2i64) && (c == -1i64) && (d == 4i64) && (s.width == 9000i64)) { pass 1i32; }
+    pass 0i32;
+};
+pub func:main = int32(cstring[]:argv) {
+    int32:bad = (raw proof_order()) + (raw proof_clock()) + (raw proof_recovery()) + (raw proof_boxes()) + (raw proof_elements()) + (raw proof_units()) + (raw proof_numbers()) + (raw proof_tiles());
+    exit bad;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

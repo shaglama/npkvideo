@@ -1,0 +1,206 @@
+mod:qoi_stream;
+
+// QOI-Stream: this library's own way to keep pictures of a screen, without losing anything. What changes from one picture to the next is mostly little, so a picture is cut into tiles of 64 x 64 pixels, and only those that changed are
+// written. They are images in the format QOI, compressed once more with LZ4. Each picture has a head of 16 bytes, all numbers with the lowest byte first:
+//     "NQS1"   the kind: 0 all of the picture, 1 what has changed, 2 nothing has   6, for 2^6 pixels   two zeros   how long the rest is without LZ4, and how long it is: 4 bytes each
+// What has changed: a bit for each tile, row by row and the lowest bit first, and an image of 64 pixels width with all these tiles below each other. Tiles that the edge cuts are filled with their last column and row.
+use "../contracts/video_types.npk".*;
+use "../../../npkimg/src/codecs/qoi.npk".*;
+use "../../../npkimg/src/session/row_sink.npk".*;
+use "../../../npkimg/src/session/byte_cursor.npk".{trade_buffers, load_le32, store_le32};
+use "../../../npkimg/src/color/cicp_ycbcr.npk".*;
+use "../../../npkcompress/src/lz4/lz4_codec.npk".{Lz4HashTable, lz4_hash_table, lz4_block_bound, lz4_block_encode, lz4_block_decode};
+use "../../../npkcompress/src/contracts/stream_types.npk".{StepStatus, StepOutcome};
+
+pub fixed int64:QOI_HEAD = 16i64;
+fixed int64:TILE = 64i64;
+fixed int64:WHOLE = 0i64;
+fixed int64:CHANGES = 1i64;
+fixed int64:SAME = 2i64;
+fixed ImageLimits:NO_LIMITS = ImageLimits{ max_width: 67108864i64, max_height: 67108864i64, max_pixels: 1099511627776i64, max_alloc_bytes: 17179869184i64, max_anim_frames: 1i64, max_ticks: 1099511627776i64 };
+
+// Bytes from one row of a decoded picture to the next: npkimg makes them a multiple of 16
+pub func:line_bytes = int64(int64:width) pure never fails { pass 16i64 * ((width + 3i64) / 4i64); };
+pub struct:QoiStream = {
+    int64:width; int64:height;
+    buffer:pixels;                              // the last picture: blue, green, red, 255, with line_bytes(width) from row to row
+    bool:there;                                 // whether there is one
+    buffer:packed; buffer:tiles;                // for work
+    Lz4HashTable:table;
+};
+pub func:qoi_stream = QoiStream(int64:width, int64:height) never fails {
+    bool:good = (width >= 1i64) && (height >= 1i64) && (width <= LARGEST_SIDE) && (height <= LARGEST_SIDE);
+    pass QoiStream{ width: is (good) : width : 1i64, height: is (good) : height : 1i64, pixels: buffer_new(is (good) : (raw line_bytes(width)) * height : 16i64), there: false, packed: buffer_new(0i64), tiles: buffer_new(0i64), table: raw lz4_hash_table() };
+};
+func:tiles_in = int64(int64:n) pure never fails { pass (n + TILE - 1i64) / TILE; };
+func:room = NIL(buffer->:b, int64:n) never fails { if ((<-b).len < n) { buffer:more = buffer_new(n); drop trade_buffers(b, @more); } pass NIL; };
+
+// An image in the format QOI, which has to have this size, into `out`
+func:qoi_into = bool(fixed uint8[]:b, int64:w, int64:h, buffer->:out) never fails {
+    ImageHead:head = raw qoi_head(b);
+    if ((head.info.status != ImgStatus.Ok) || ((head.info.width => int64) != w) || ((head.info.height => int64) != h)) { pass false; }
+    buffer:mine = buffer_new(0i64);
+    drop trade_buffers(out, @mine);
+    RowSink:k = raw sink_over(w, h, PixelFormat.Bgra8Premul, 0i64, 1i64, raw color_move(CICP_SRGB), move(mine));
+    Budget:left = raw budget_new(0i64, NO_LIMITS);
+    ImgStatus:s = raw qoi_decode(b, @k, @left);
+    drop trade_buffers(out, @k.out);
+    pass s == ImgStatus.Ok;
+};
+// The next picture. After anything but Ok the one before is still there, or none when it was this that got damaged.
+pub func:qoi_stream_read = VideoStatus(QoiStream->:q, fixed uint8[]:b) never fails {
+    if (b.len < QOI_HEAD) { pass VideoStatus.Damaged; }
+    if ((raw load_le32(b, 0i64)) != 827543886u32) { pass VideoStatus.NotThis; }
+    int64:kind = b[4i64] => int64;
+    if ((b[5i64] != 6u8) || (b[6i64] != 0u8) || (b[7i64] != 0u8)) { pass VideoStatus.Unsupported; }
+    int64:plain = (raw load_le32(b, 8i64)) => int64;
+    int64:packed = (raw load_le32(b, 12i64)) => int64;
+    if (kind == SAME) { pass (is ((plain != 0i64) || (packed != 0i64)) : VideoStatus.Damaged : (is (q.there) : VideoStatus.Ok : VideoStatus.Damaged)); }
+    if (kind > SAME) { pass VideoStatus.Unsupported; }
+    if ((kind == CHANGES) && (!q.there)) { pass VideoStatus.Damaged; }
+    int64:across = raw tiles_in(q.width);
+    int64:all = across * (raw tiles_in(q.height));
+    int64:bits = is (kind == CHANGES) : (all + 7i64) / 8i64 : 0i64;
+    if ((packed > b.len - QOI_HEAD) || (plain < bits + 22i64) || (plain > bits + 22i64 + (5i64 * (is (kind == CHANGES) : TILE * TILE * all : q.width * q.height)))) { pass VideoStatus.Damaged; }
+    drop room(@q.packed, plain);
+    StepOutcome:s = raw lz4_block_decode(b[QOI_HEAD...(QOI_HEAD + packed)], q.packed[0i64...plain]);
+    if ((s.status != StepStatus.StreamDone) || (s.bytes_written != plain)) { pass VideoStatus.Damaged; }
+    if (kind == WHOLE) {
+        q.there = raw qoi_into(q.packed[0i64...plain], q.width, q.height, @q.pixels);
+        pass (is (q.there) : VideoStatus.Ok : VideoStatus.Damaged);
+    }
+    int64:count = 0i64;
+    int64:i = 0i64;
+    while (i < 8i64 * bits) decreases ((8i64 * bits) - i) { if (((q.packed[i >> 3i64] >> ((i & 7i64) =>! uint8)) & 1u8) != 0u8) { if (i >= all) { pass VideoStatus.Damaged; } count = count + 1i64; } i = i + 1i64; }
+    if (count == 0i64) { pass VideoStatus.Damaged; }
+    drop room(@q.tiles, 4i64 * TILE * TILE * count);
+    if (!(raw qoi_into(q.packed[bits...plain], TILE, TILE * count, @q.tiles))) { pass VideoStatus.Damaged; }
+    int64:k = 0i64;
+    i = 0i64;
+    while (i < all) decreases (all - i) {
+        if (((q.packed[i >> 3i64] >> ((i & 7i64) =>! uint8)) & 1u8) != 0u8) { drop tile_into(q, i, k); k = k + 1i64; }
+        i = i + 1i64;
+    }
+    pass VideoStatus.Ok;
+};
+// Where a tile is, and how much of it is inside
+#[derive(Copy)]
+struct:TileAt = { int64:left; int64:top; int64:width; int64:height; };
+func:tile_at = TileAt(int64:width, int64:height, int64:i) pure never fails {
+    int64:across = raw tiles_in(width);
+    int64:left = TILE * (i % across);
+    int64:top = TILE * (i / across);
+    pass TileAt{ left: left, top: top, width: raw least(TILE, width - left), height: raw least(TILE, height - top) };
+};
+func:tile_into = NIL(QoiStream->:q, int64:i, int64:k) never fails {
+    TileAt:t = raw tile_at(q.width, q.height, i);
+    int64:y = 0i64;
+    while (y < t.height) decreases (t.height - y) {
+        int64:to = ((t.top + y) * (raw line_bytes(q.width))) + (4i64 * t.left);
+        int64:from = 4i64 * TILE * ((TILE * k) + y);
+        uint8[]:line = q.pixels[to...(to + (4i64 * t.width))];
+        fixed uint8[]:new = q.tiles[from...(from + (4i64 * t.width))];
+        discard(mmov(line.ptr =>! wild uint8->, new.ptr =>! wild uint8->, line.len));
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+
+// --- Writing
+// The next picture as bytes behind those of `out`: all of it when `whole`, or when there was none before. Alpha doesn't count.
+pub func:qoi_stream_write = NIL(QoiStream->:q, fixed uint8[]:bgra, int64:stride, bool:whole, List<uint8>->:out) never fails {
+    int64:row = 4i64 * q.width;
+    if ((stride < row) || (bgra.len < ((q.height - 1i64) * stride) + row)) { pass NIL; }
+    if (whole || (!q.there)) {
+        int64:line = raw line_bytes(q.width);
+        int64:y = 0i64;
+        while (y < q.height) decreases (q.height - y) { drop opaque_row(bgra[(y * stride)...((y * stride) + row)], q.pixels[(y * line)...((y * line) + row)]); y = y + 1i64; }
+        q.there = true;
+        int64:n = raw qoi_bound(q.width, q.height, true);
+        drop room(@q.packed, n);
+        EncodeResult:r = raw qoi_encode(raw surface(q.width, q.height), q.pixels[0i64...(q.height * line)], true, q.packed[0i64...n]);
+        drop put_packed(q, WHOLE, r.bytes_written, out);
+        pass NIL;
+    }
+    int64:all = (raw tiles_in(q.width)) * (raw tiles_in(q.height));
+    int64:bits = (all + 7i64) / 8i64;
+    List<int64>:changed = raw list_init::<int64>(all);
+    int64:i = 0i64;
+    while (i < all) decreases (all - i) { if (raw take_tile(q, bgra, stride, i)) { drop list_push(@changed, i); } i = i + 1i64; }
+    int64:count = changed.count;
+    if (count == 0i64) { drop put_head(out, SAME, 0i64, 0i64); pass NIL; }
+    drop room(@q.tiles, 4i64 * TILE * TILE * count);
+    int64:n = bits + (raw qoi_bound(TILE, TILE * count, true));
+    drop room(@q.packed, n);
+    i = 0i64;
+    while (i < bits) decreases (bits - i) { q.packed[i] = 0u8; i = i + 1i64; }
+    i = 0i64;
+    while (i < count) decreases (count - i) {
+        int64:k = changed[i];
+        q.packed[k >> 3i64] = q.packed[k >> 3i64] | (1u8 << ((k & 7i64) =>! uint8));
+        drop tile_out(q, k, i);
+        i = i + 1i64;
+    }
+    EncodeResult:r = raw qoi_encode(raw surface(TILE, TILE * count), q.tiles[0i64...(4i64 * TILE * TILE * count)], true, q.packed[bits...n]);
+    drop put_packed(q, CHANGES, bits + r.bytes_written, out);
+    pass NIL;
+};
+func:surface = ImageSurface(int64:w, int64:h) never fails {
+    pass ImageSurface{ id: ImageId{ i: 0i64 }, width: w =>! int32, height: h =>! int32, stride_bytes: (raw line_bytes(w)) =>! int32, format: PixelFormat.Bgra8Srgb, cicp: CICP_SRGB, color_flags: 0u8, exif_orientation: 1u8, hotspot_x: 0i16, hotspot_y: 0i16, byte_len: (raw line_bytes(w)) * h };
+};
+func:opaque_row = NIL(fixed uint8[]:from, uint8[]:to) never fails { int64:x = 0i64; while (x < to.len) decreases (to.len - x) { drop store_le32(to, x, (raw load_le32(from, x)) | 4278190080u32); x = x + 4i64; } pass NIL; };
+// Whether a tile isn't what it was. Then it is from now on
+func:take_tile = bool(QoiStream->:q, fixed uint8[]:bgra, int64:stride, int64:i) never fails {
+    TileAt:t = raw tile_at(q.width, q.height, i);
+    bool:other = false;
+    int64:y = 0i64;
+    while (y < t.height) decreases (t.height - y) {
+        int64:from = ((t.top + y) * stride) + (4i64 * t.left);
+        int64:to = ((t.top + y) * (raw line_bytes(q.width))) + (4i64 * t.left);
+        fixed uint8[]:a = bgra[from...(from + (4i64 * t.width))];
+        uint8[]:b = q.pixels[to...(to + (4i64 * t.width))];
+        int64:x = 0i64;
+        while (x < b.len) decreases (b.len - x) {
+            uint32:p = (raw load_le32(a, x)) | 4278190080u32;
+            if (p != (raw load_le32(b, x))) { other = true; drop store_le32(b, x, p); }
+            x = x + 4i64;
+        }
+        y = y + 1i64;
+    }
+    pass other;
+};
+func:tile_out = NIL(QoiStream->:q, int64:i, int64:k) never fails {
+    TileAt:t = raw tile_at(q.width, q.height, i);
+    int64:y = 0i64;
+    while (y < TILE) decreases (TILE - y) {
+        int64:from = ((t.top + (raw least(y, t.height - 1i64))) * (raw line_bytes(q.width))) + (4i64 * t.left);
+        int64:to = 4i64 * TILE * ((TILE * k) + y);
+        uint32:p = 0u32;
+        int64:x = 0i64;
+        while (x < TILE) decreases (TILE - x) {
+            if (x < t.width) { p = raw load_le32(q.pixels[0i64...q.pixels.len], from + (4i64 * x)); }
+            drop store_le32(q.tiles[0i64...q.tiles.len], to + (4i64 * x), p);
+            x = x + 1i64;
+        }
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+func:put_le32 = NIL(List<uint8>->:out, int64:v) never fails { int64:i = 0i64; while (i < 4i64) decreases (4i64 - i) { drop list_push(out, ((v >> (8i64 * i)) & 255i64) =>! uint8); i = i + 1i64; } pass NIL; };
+func:put_head = NIL(List<uint8>->:out, int64:kind, int64:plain, int64:packed) never fails {
+    drop put_le32(out, 827543886i64);                                               // NQS1
+    drop put_le32(out, kind | (6i64 << 8i64));
+    drop put_le32(out, plain);
+    drop put_le32(out, packed);
+    pass NIL;
+};
+func:put_packed = NIL(QoiStream->:q, int64:kind, int64:n, List<uint8>->:out) never fails {
+    int64:most_bytes = raw lz4_block_bound(n);
+    buffer:b = buffer_new(most_bytes);
+    StepOutcome:s = raw lz4_block_encode(@q.table, q.packed[0i64...n], b[0i64...most_bytes]);
+    drop put_head(out, kind, n, s.bytes_written);
+    drop list_reserve(out, s.bytes_written);
+    int64:i = 0i64;
+    while (i < s.bytes_written) decreases (s.bytes_written - i) { drop list_push(out, b[i]); i = i + 1i64; }
+    pass NIL;
+};

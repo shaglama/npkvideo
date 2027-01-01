@@ -1,0 +1,185 @@
+mod:wp19_player;
+
+use "../src/contracts/video_types.npk".*;
+use "../../npkaudio/src/contracts/shared.npk".*;
+use "../../npkaudio/src/engine/engine_memory.npk".{Entry, next_entry, entry_bytes, drop_entry};
+use "../src/play/film_memory.npk".*;
+use "../src/play/film_worker.npk".*;
+use "../src/play/hard_frames.npk".*;
+use "../src/play/clock.npk".*;
+use "../src/play/order.npk".*;
+use "../src/play/recovery.npk".*;
+use "../src/play/film.npk".*;
+use "./batch.npk".*;
+use "./words.npk".*;
+
+func:sum_of = int64(fixed uint8[]:b) never fails { int64:s = 0i64; int64:k = 0i64; while (k < b.len) decreases (b.len - k) { s = ((s * 31i64) + (b[k] => int64)) % 1000000007i64; k = k + 1i64; } pass s; };
+func:one_if = int64(bool:x) pure never fails { pass is (x) : 1i64 : 0i64; };
+func:event_at = DecodeEvent(int64:n) never fails {
+    pick (n) {
+        (0i64) { pass DecodeEvent.DecoderThere; }, (1i64) { pass DecodeEvent.DecoderUnfit; }, (2i64) { pass DecodeEvent.DecoderLost; }, (3i64) { pass DecodeEvent.DecoderGone; },
+        (4i64) { pass DecodeEvent.SessionMade; }, (*) { pass DecodeEvent.SessionRefused; }
+    }
+};
+// What happened goes to the answer: which operation it was, how many numbers follow, and these
+func:tell_all = NIL(Out->:o, int64:what, fixed int64[]:v) never fails { drop put64(o, what); drop put64(o, v.len); int64:i = 0i64; while (i < v.len) decreases (v.len - i) { drop put64(o, v[i]); i = i + 1i64; } pass NIL; };
+func:number_or = int64(int64:n, int64:usual) pure never fails { pass is (n == 0i64) : usual : n; };
+
+func:files_open = int64() never fails { int64:n = 0i64; int64:k = 0i64; while (k < 256i64) decreases (256i64 - k) { if ((sys(72i64, k, 1i64, 0i64) ?| -1i64) >= 0i64) { n = n + 1i64; } k = k + 1i64; } pass n; };
+// Pages of memory that the program has in all: the first number of /proc/self/statm
+func:memory_mapped = int64() never fails {
+    fixed uint8[]:name = string_bytes("/proc/self/statm");
+    buffer:z = buffer_new(name.len + 1i64);
+    int64:i = 0i64;
+    while (i < name.len) decreases (name.len - i) { z[i] = name[i]; i = i + 1i64; }
+    int64:file = sys(2i64, z[0i64...z.len].ptr, 0i64, 0i64) ?| -1i64;
+    buffer:b = buffer_new(64i64);
+    int64:got = sys(0i64, file, b[0i64...b.len].ptr, 64i64) ?| 0i64;
+    discard(sys(3i64, file) ?| 0i64);
+    int64:v = 0i64;
+    i = 0i64;
+    while ((i < got) && (b[i] >= 48u8)) decreases (got - i) { v = (10i64 * v) + ((b[i] => int64) - 48i64); i = i + 1i64; }
+    pass v;
+};
+
+// One film without threads. The case: n[0] is how long the name of its file is (or 0 for the standard input), n[1] a sum of 1 for sound, 2 for a decoder that is somewhere else, 4 to play at once, n[2] and n[3] how large pictures may be, n[4] that no read is
+// longer. Behind the name come operations, six numbers for each.
+func:one = NIL(FilmHouse->:house, fixed uint8[]:b, Case->:c, Out->:o) never fails {
+    int64:file = 0i64;
+    if (c.n[0i64] > 0i64) {
+        buffer:name = buffer_new(c.n[0i64] + 1i64);
+        int64:i = 0i64;
+        while (i < c.n[0i64]) decreases (c.n[0i64] - i) { name[i] = b[c.from + i]; i = i + 1i64; }
+        file = sys(2i64, name[0i64...name.len].ptr, 524288i64, 0i64) ?| -1i64;
+    }
+    else { file = sys(32i64, 0i64) ?| -1i64; }
+    FilmConfig:config = FilmConfig{ most_width: c.n[2i64], most_height: c.n[3i64], sound: (c.n[1i64] & 1i64) != 0i64, hardware: (c.n[1i64] & 2i64) != 0i64, playing: (c.n[1i64] & 4i64) != 0i64 };
+    Film:f = raw film_open(house, config, file);
+    FilmWorker:w = raw film_worker_new(f.s);
+    w.film.source.cut = c.n[4i64];
+    List<int64>:busy = raw list_init::<int64>(16i64);               // pictures that the decoder has
+    List<int64>:list = raw list_init::<int64>(32i64);
+    List<uint8>:bytes = raw list_init::<uint8>(1024i64);
+    int64:at = c.from + c.n[0i64];
+    while (at + 48i64 <= c.to) decreases (c.to - at) {
+        int64[5]:v = [raw get64(b, at + 8i64), raw get64(b, at + 16i64), raw get64(b, at + 24i64), raw get64(b, at + 32i64), raw get64(b, at + 40i64)];
+        int64:what = raw get64(b, at);
+        at = at + 48i64;
+        pick (what) {
+            (0i64) { int64:left = v[0i64]; while (left > 0i64) decreases left { left = left - 1i64; if ((raw film_worker_step(@w, v[1i64])) != WorkerStep.Busy) { left = 0i64; } } },
+            (1i64) {
+                VideoTick:t = VideoTick{ now_us: v[0i64], shown_at_us: v[1i64], refresh_us: v[2i64], heard: v[3i64] >= 0i64, heard_us: v[3i64] };
+                FilmPicture:p = raw film_show(@f, @t);
+                fixed uint8[]:x = raw film_pixels(@f);
+                int64[9]:r = [raw one_if(p.there), raw one_if(p.fresh), p.pts_us, p.number, f.at_us, p.width, p.height, is (p.fresh && (x.len > 0i64)) : raw sum_of(x) : 0i64, raw one_if(f.ended)];
+                drop tell_all(o, 1i64, r[0i64...9i64]);
+            },
+            (2i64) { drop film_play(@f, v[0i64] == 1i64, v[1i64]); },
+            (3i64) { int64[1]:r = [raw one_if(raw film_seek(@f, v[0i64], v[1i64] == 1i64))]; drop tell_all(o, 3i64, r[0i64...1i64]); },
+            (4i64) { drop film_size(@f, v[0i64], v[1i64]); },
+            (5i64) { drop film_choose_sound(@f, v[0i64]); },
+            (6i64) {
+                FilmState:s = raw film_state(@f, v[0i64]);
+                int64[16]:r = [raw one_if(s.known), s.status =>! int64, s.trouble =>! int64, raw one_if(s.playing), raw one_if(s.ended), raw one_if(s.moving), s.position_us, s.duration_us, raw one_if(s.seekable), s.tracks, s.picture, s.sound, s.decoder =>! int64,
+                               s.broken, s.left_out, f.metrics.dropped];
+                drop tell_all(o, 6i64, r[0i64...16i64]);
+            },
+            (7i64) {
+                // Everything that waits for who plays the sound, or v[0] of it
+                int64:left = raw number_or(v[0i64], 1000000i64);
+                Ring:r = raw sound_ring(f.s);
+                while ((left > 0i64) && (f.s.count > 0i64)) decreases left {
+                    left = left - 1i64;
+                    Entry:e = raw next_entry(@r);
+                    if (e.kind == 0i64) { left = 0i64; continue; }
+                    drop entry_bytes(@r, @e, @bytes);
+                    drop drop_entry(@r, @e);
+                    int64[6]:q = [e.kind, e.about[0i64], e.about[1i64], e.about[2i64], bytes.count, raw sum_of(bytes[0i64...bytes.count])];
+                    drop tell_all(o, 7i64, q[0i64...6i64]);
+                }
+            },
+            (8i64) { int64[1]:r = [(raw film_decoder(@f, raw event_at(v[0i64]), v[1i64])) =>! int64]; if ((v[0i64] >= 1i64) && (v[0i64] != 4i64)) { drop list_clear(@busy); } drop tell_all(o, 8i64, r[0i64...1i64]); },
+            (9i64) {
+                int64:left = v[0i64];
+                while (left > 0i64) decreases left {
+                    left = left - 1i64;
+                    FilmJob:j = raw film_next_job(@f);
+                    if (!j.there) { left = 0i64; continue; }
+                    drop list_push(@busy, j.number);
+                    drop hard_references(@f.hard, @list);
+                    HardShape:s = raw hard_shape(@f.hard, @f.track);
+                    drop put64(o, 9i64);
+                    drop put64(o, 12i64 + list.count);
+                    int64[12]:r = [j.number, j.slot, f.job.pts_us, j.codec =>! int64, raw sum_of(f.hard.out[0i64...f.hard.out.count]), s.width, s.height, s.part.left, s.part.top, s.part.width, s.part.height, f.hard.depth];
+                    int64:i = 0i64;
+                    while (i < 12i64) decreases (12i64 - i) { drop put64(o, r[i]); i = i + 1i64; }
+                    i = 0i64;
+                    while (i < list.count) decreases (list.count - i) { drop put64(o, list[i]); i = i + 1i64; }
+                }
+            },
+            (10i64) {
+                // The decoder is done with the first v[0] pictures that it has; v[1] says whether they are good
+                int64:n = raw between(v[0i64], 0i64, busy.count);
+                int64:i = 0i64;
+                while (i < n) decreases (n - i) { drop film_job_done(@f, busy[i], v[1i64] == 1i64); i = i + 1i64; }
+                i = n;
+                while (i < busy.count) decreases (busy.count - i) { busy[i - n] = busy[i]; i = i + 1i64; }
+                drop list_truncate(@busy, busy.count - n);
+            },
+            (11i64) { int64[1]:r = [raw one_if(raw film_step(@f))]; drop tell_all(o, 11i64, r[0i64...1i64]); },
+            (12i64) { int64[1]:r = [raw film_rest(@f, v[0i64])]; drop tell_all(o, 12i64, r[0i64...1i64]); },
+            (13i64) { int64[6]:r = [f.metrics.shown, f.metrics.dropped, f.metrics.early, f.metrics.late, f.metrics.last_us, f.metrics.farthest_us]; drop tell_all(o, 13i64, r[0i64...6i64]); },
+            (14i64) {
+                drop list_clear(@list);
+                int64:i = raw most(f.hard.number - 64i64, 1i64);
+                while (i <= f.hard.number) decreases (f.hard.number + 1i64 - i) { if (raw film_keeps(@f, i)) { drop list_push(@list, i); } i = i + 1i64; }
+                drop tell_all(o, 14i64, list[0i64...list.count]);
+            },
+            (17i64) { f.silent = (v[0i64] == 1i64); },
+            // The application is just saying what time it is, and stops in the middle of it
+            (18i64) { drop set(f.s, PAGE, (raw get(f.s, PAGE)) | 1i64); drop set(f.s, PAGE + 2i64, 0i64); },
+            (16i64) { int64[2]:r = [raw files_open(), raw memory_mapped()]; drop tell_all(o, 16i64, r[0i64...2i64]); },
+            (15i64) { MediaTrack:t = raw film_track(@f, v[0i64]); int64[9]:r = [t.kind =>! int64, t.status =>! int64, t.video =>! int64, t.sound =>! int64, t.width, t.height, t.rate, t.channels, t.language]; drop tell_all(o, 15i64, r[0i64...9i64]); },
+            (*) { }
+        }
+    }
+    Shared:s = f.s;
+    drop film_close(@f);
+    if ((s.count > 0i64) && ((raw film_worker_step(@w, 0i64)) == WorkerStep.Over)) { drop film_worker_leave(@w); drop film_memory_free(s); drop set(house.s, raw place_word(f.place, H_FILM), 0i64); }
+    pass NIL;
+};
+pub func:main = int32(cstring[]:argv) {
+    FileBytes:file = raw load_file(raw arg(argv, 1i64));
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    FilmHouse:house = raw film_house(1i64);
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        at = c.to;
+        Out:o = raw out_make();
+        drop one(@house, b, @c, @o);
+        drop answer(0i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+    }
+    drop film_house_close(@house);
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

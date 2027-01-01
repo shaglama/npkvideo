@@ -1,0 +1,176 @@
+mod:wp14_pixels;
+
+use "../src/contracts/video_types.npk".*;
+use "../src/demux/byte_source.npk".*;
+use "../src/demux/media_file.npk".*;
+use "../src/pixels/yuv.npk".*;
+use "../src/pixels/scale.npk".*;
+use "../src/pixels/recorder.npk".*;
+use "../src/pixels/soft_frames.npk".*;
+use "./batch.npk".*;
+use "./words.npk".*;
+
+func:form_at = YuvForm(int64:n) never fails { pick (n) { (0i64) { pass YuvForm.I420; }, (1i64) { pass YuvForm.I422; }, (2i64) { pass YuvForm.I444; }, (3i64) { pass YuvForm.Nv12; }, (*) { pass YuvForm.P010; } } };
+func:some = int64(int64:v, int64:from, int64:bits) never fails { pass (v >> from) & ((1i64 << bits) - 1i64); };
+// All 2^24 colours as one picture: the brightness is the lower half of x, and the two others are the rest
+func:all_colors = buffer(int64:plane) never fails {
+    buffer:b = buffer_new(16777216i64);
+    int64:i = 0i64;
+    while (i < 16777216i64) decreases (16777216i64 - i) { b[i] = ((i >> (8i64 * plane)) & 255i64) =>! uint8; i = i + 1i64; }
+    pass b;
+};
+// n[0]: 0 all colours with the matrix n[1], full range when n[2] is 1. 1 a picture: n[1] has the form, width, height, where the colours are, matrix and range, n[2] and n[3] how many bytes are between rows, n[4] the length of the
+// first plane, n[5] of the second. 2 another size: n[1] width and height, n[2] the part, n[3] the turn, n[4] the new size. 3 how large it is shown: n[1] to n[3]. 4 packets, each behind its length, of a film with codec n[1] and the
+// size n[2]: what became of each, and a sum of the picture
+func:one = NIL(fixed uint8[]:b, Case->:c) never fails {
+    int64:kind = c.n[0i64];
+    ColorInfo:color = NO_COLOR_INFO;
+    if (kind == 0i64) {
+        buffer:y = raw all_colors(0i64);
+        buffer:u = raw all_colors(1i64);
+        buffer:v = raw all_colors(2i64);
+        buffer:o = buffer_new(67108864i64);
+        color.matrix = c.n[1i64];
+        color.full_range = (c.n[2i64] == 1i64);
+        YuvPlanes:p = YuvPlanes{ form: YuvForm.I444, width: 4096i64, height: 4096i64, stride: 4096i64, color_stride: 4096i64, center_x: false, center_y: false };
+        bool:good = raw yuv_to_bgra(@p, color, y[0i64...y.len], u[0i64...u.len], v[0i64...v.len], o[0i64...o.len], 16384i64);
+        drop answer(is (good) : 1i64 : 0i64, 0i64, 0i64, 0i64, o[0i64...o.len]);
+        pass NIL;
+    }
+    fixed uint8[]:data = b[c.from...c.to];
+    if (kind == 1i64) {
+        int64:q = c.n[1i64];
+        YuvPlanes:p = YuvPlanes{ form: raw form_at(raw some(q, 0i64, 4i64)), width: raw some(q, 4i64, 16i64), height: raw some(q, 20i64, 16i64), stride: c.n[2i64], color_stride: c.n[3i64],
+            center_x: (raw some(q, 36i64, 1i64)) == 1i64, center_y: (raw some(q, 37i64, 1i64)) == 1i64 };
+        color.matrix = raw some(q, 40i64, 8i64);
+        color.full_range = (raw some(q, 38i64, 1i64)) == 1i64;
+        int64:n = 4i64 * p.width * p.height;
+        buffer:o = buffer_new(n + 3i64);
+        int64:off = p.height & 3i64;                 // where a number of four bytes may begin, and where not
+        int64:second = c.n[4i64];
+        int64:third = second + c.n[5i64];
+        bool:good = raw yuv_to_bgra(@p, color, data[0i64...second], data[second...third], data[third...data.len], o[off...(off + n)], 4i64 * p.width);
+        drop answer(is (good) : 1i64 : 0i64, 0i64, 0i64, 0i64, o[off...(off + n)]);
+        pass NIL;
+    }
+    if (kind == 2i64) {
+        Part:p = Part{ left: raw some(c.n[2i64], 0i64, 15i64), top: raw some(c.n[2i64], 15i64, 15i64), width: raw some(c.n[2i64], 30i64, 15i64), height: raw some(c.n[2i64], 45i64, 15i64) };
+        int64:w = raw some(c.n[4i64], 0i64, 20i64);
+        int64:h = raw some(c.n[4i64], 20i64, 20i64);
+        int64:off = h & 3i64;
+        buffer:o = buffer_new((4i64 * w * h) + off);
+        bool:good = raw scale_bgra(data, c.n[1i64], p, c.n[3i64], o[off...o.len], w, h);
+        drop answer(is (good) : 1i64 : 0i64, 0i64, 0i64, 0i64, o[off...o.len]);
+        pass NIL;
+    }
+    if (kind == 3i64) {
+        ShownSize:s = raw shown_size(c.n[1i64], c.n[2i64], raw some(c.n[3i64], 0i64, 20i64), raw some(c.n[3i64], 20i64, 20i64), raw some(c.n[3i64], 40i64, 10i64), c.n[4i64], c.n[5i64]);
+        drop answer(s.width, s.height, 0i64, 0i64, data[0i64...0i64]);
+        pass NIL;
+    }
+    SoftFrames:f = raw soft_frames(is (c.n[1i64] == 0i64) : VideoCodec.QoiStream : VideoCodec.Mjpeg, raw some(c.n[2i64], 0i64, 20i64), raw some(c.n[2i64], 20i64, 20i64));
+    Out:o = raw out_make();
+    int64:at = 0i64;
+    while (at + 8i64 <= data.len) decreases (data.len - at) {
+        int64:n = raw get64(data, at);
+        VideoStatus:s = raw soft_read(@f, data[(at + 8i64)...(at + 8i64 + n)]);
+        int64:sum = 0i64;
+        if (f.width > 0i64) {
+            MediaTrack:t = raw no_track();
+            ShownSize:z = raw shown_size(f.width, f.height, 1i64, 1i64, 0i64, 64i64, 64i64);
+            buffer:small = buffer_new(4i64 * z.width * z.height);
+            discard(raw soft_show(@f, @t, small[0i64...small.len], z));
+            int64:k = 0i64;
+            while (k < small.len) decreases (small.len - k) { sum = ((sum * 31i64) + (small[k] => int64)) % 1000000007i64; k = k + 1i64; }
+        }
+        drop put64(@o, s =>! int64);
+        drop put64(@o, sum);
+        at = at + 8i64 + n;
+    }
+    drop answer(0i64, 0i64, 0i64, 0i64, o.bytes[0i64...o.n]);
+    pass NIL;
+};
+func:batch_of = NIL(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) { Case:c = raw case_at(b, at); at = c.to; drop one(b, @c); }
+    pass NIL;
+};
+// Pictures from a file, which has width, height, how many, and when the last one ends, and for each when it comes and its pixels, as a film to the standard output
+func:record = int32(string:path) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    int64:w = raw get64(b, 0i64);
+    int64:h = raw get64(b, 8i64);
+    int64:n = raw get64(b, 16i64);
+    Recorder:r = raw record_to(1i64, w, h);
+    int64:at = 32i64;
+    int64:i = 0i64;
+    while (i < n) decreases (n - i) {
+        VideoStatus:s = raw record_picture(@r, b[(at + 8i64)...(at + 8i64 + (4i64 * w * h))], 4i64 * w, raw get64(b, at));
+        if (s != VideoStatus.Ok) { pass 2i32; }
+        at = at + 8i64 + (4i64 * w * h);
+        i = i + 1i64;
+    }
+    if ((raw record_end(@r, raw get64(b, 24i64))) != VideoStatus.Ok) { pass 3i32; }
+    pass 0i32;
+};
+// The pictures of the film at the standard input, `wide` x `high` at most, each as an answer: when it comes, how large it is, what became of it, and its pixels. From time `from` on when that isn't negative
+func:show = int32(int64:wide, int64:high, int64:from) never fails {
+    MediaFile:f = raw media_open(raw source_of_file(0i64));
+    int64:k = raw usual_track(@f, TrackKind.Picture);
+    if (k < 0i64) { pass 4i32; }
+    MediaTrack:t = raw track_at(@f, k);
+    int64:i = 0i64;
+    while (i < (raw track_count(@f))) decreases (64i64 - i) { drop want_track(@f, i, i == k); i = i + 1i64; }
+    if (from >= 0i64) { discard(raw media_seek(@f, from)); }
+    SoftFrames:s = raw soft_frames(t.video, t.width, t.height);
+    List<uint8>:bytes = raw list_init::<uint8>(65536i64);
+    MediaPacket:p = NO_PACKET;
+    int64:left = 1000000i64;
+    while ((left > 0i64) && ((raw media_next(@f, @p)) == VideoStatus.Ok)) decreases left {
+        left = left - 1i64;
+        discard(raw media_read(@f, p, @bytes));
+        VideoStatus:r = raw soft_read(@s, bytes[0i64...bytes.count]);
+        ShownSize:z = raw shown_size(s.width, s.height, t.aspect_x, t.aspect_y, t.turn, wide, high);
+        buffer:o = buffer_new(4i64 * z.width * z.height);
+        discard(raw soft_show(@s, @t, o[0i64...o.len], z));
+        drop answer(p.pts_us, z.width, z.height, r =>! int64, o[0i64...o.len]);
+    }
+    pass 0i32;
+};
+func:number_in = int64(string:s) never fails {
+    fixed uint8[]:b = string_bytes(s);
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { if (b[i] != 45u8) { v = (10i64 * v) + ((b[i] => int64) - 48i64); } i = i + 1i64; }
+    pass (is ((b.len > 0i64) && (b[0i64] == 45u8)) : 0i64 - v : v);
+};
+pub func:main = int32(cstring[]:argv) {
+    string:first = raw arg(argv, 1i64);
+    if (raw first.eq("record")) { exit raw record(raw arg(argv, 2i64)); }
+    if (raw first.eq("show")) { exit raw show(raw number_in(raw arg(argv, 2i64)), raw number_in(raw arg(argv, 3i64)), raw number_in(raw arg(argv, 4i64))); }
+    drop batch_of(first);
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

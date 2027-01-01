@@ -1,0 +1,130 @@
+mod:film_sound;
+
+// The sound of a film, played by npkaudio's engine, which then says what time it is in the film. To be called at least some times in a second, and always in front of film_show:
+//
+//     VideoTick:t = raw video_tick(now_us, shown_at_us, refresh_us);
+//     drop film_hear(@film, @sound, @engine, @t);
+//     FilmPicture:p = raw film_show(@film, @t);
+use "../contracts/video_types.npk".*;
+use "../../../npkaudio/src/contracts/audio_types.npk".{AudioTrackInfo, AudioStatus, PrivateForm, ONE_Q30};
+use "../../../npkaudio/src/contracts/shared.npk".*;
+use "../../../npkaudio/src/engine/engine_memory.npk".{Entry, next_entry, entry_bytes, drop_entry};
+use "../../../npkaudio/src/engine/audio_engine.npk".*;
+use "./film_memory.npk".*;
+use "./clock.npk".*;
+use "./film.npk".*;
+
+pub struct:FilmSound = {
+    int64:stream;                               // of the engine, or 0
+    int64:gain;                                 // Q30
+    bool:waits; Entry:entry; List<uint8>:bytes; // what the engine had no room for
+    int64:jump;                                 // the last one that the engine knows of
+    int64:begins_us; bool:begun;                // its first sound belongs to that time of the film, and waits for it
+    int64:until_us;                             // what it was given lasts until then
+    bool:complete;                              // and nothing follows
+};
+pub func:film_sound = FilmSound() never fails {
+    pass FilmSound{ stream: 0i64, gain: ONE_Q30, waits: false, entry: Entry{ kind: 0i64, bytes: 0i64, at: 0i64, about: [] }, bytes: raw list_init::<uint8>(4096i64), jump: -1i64, begins_us: 0i64, begun: false, until_us: 0i64, complete: false };
+};
+pub func:video_tick = VideoTick(int64:now_us, int64:shown_at_us, int64:refresh_us) never fails { pass VideoTick{ now_us: now_us, shown_at_us: raw most(shown_at_us, now_us), refresh_us: refresh_us, heard: false, heard_us: 0i64 }; };
+// How loud it is: 1.0 has 30 fractional bits. It stays so for other tracks
+pub func:film_gain = NIL(FilmSound->:q, AudioEngine->:e, int64:gain) never fails { q.gain = gain; if (q.stream != 0i64) { drop stream_gain(e, q.stream, gain); } pass NIL; };
+// The film was closed, or isn't heard any more
+pub func:film_silence = NIL(FilmSound->:q, AudioEngine->:e) never fails { if (q.stream != 0i64) { drop stream_close(e, q.stream); } q.stream = 0i64; q.waits = false; q.jump = -1i64; q.complete = false; pass NIL; };
+
+fixed int64:LONGEST_GAP = 30000000i64;          // longer ones aren't filled with silence by the engine, but waited for here
+// Gives the engine what the worker has read, and tells in `t` what is heard
+pub func:film_hear = NIL(Film->:f, FilmSound->:q, AudioEngine->:e, VideoTick->:t) never fails {
+    t.heard = false;
+    if (f.s.count == 0i64) { drop film_silence(q, e); pass NIL; }
+    FilmState:s = raw film_state(f, t.now_us);
+    if (!s.known || (s.status != VideoStatus.Ok)) { pass NIL; }
+    Ring:r = raw sound_ring(f.s);
+    bool:ahead = false;                         // what comes next isn't heard for long
+    int64:turns = 0i64;
+    while (turns < 4096i64) decreases (4096i64 - turns) {
+        turns = turns + 1i64;
+        if (!q.waits) {
+            q.entry = raw next_entry(@r);
+            if (q.entry.kind == 0i64) { break; }
+            drop entry_bytes(@r, @q.entry, @q.bytes);
+            drop drop_entry(@r, @q.entry);
+            q.waits = true;
+            if (turns == 1i64) { drop tell_change(f.s, F_BELL); }
+        }
+        if (raw give_engine(f, q, e, s.position_us, @ahead)) { q.waits = false; } else { break; }
+    }
+    if (turns > 1i64) { drop tell_change(f.s, F_BELL); }
+    if (s.sound < 0i64) { if (q.stream != 0i64) { drop film_silence(q, e); } f.silent = true; pass NIL; }
+    if (q.stream == 0i64) { f.silent = (q.jump >= 0i64); pass NIL; }
+    // What is handed out now is heard a little later. After a jump the film waits for its sound, and here that goes on at once
+    if (!q.begun) {
+        int64:at = is (s.moving) : s.position_us : raw clock_at(f.clock, t.now_us);
+        q.begun = (at + (((raw audio_status(e)).latency * 1000000i64) / (raw most(e.rate, 1i64))) >= q.begins_us);
+    }
+    // Nothing is heard before the first picture is seen
+    drop stream_pause(e, q.stream, (!s.playing) || (!f.clock.seen) || s.moving || (!q.begun));
+    StreamState:x = raw stream_state(e, q.stream);
+    f.silent = ((q.complete && x.over) || (x.status == AudioStatus.Unsupported) || (x.status == AudioStatus.Damaged) || (x.status == AudioStatus.NotThis));
+    t.heard = (x.good && x.audible && q.begun && (!x.over) && (!f.silent) && (q.jump == f.jumps) && (!(ahead && (x.waiting == 0i64))));
+    t.heard_us = x.time_us;
+    pass NIL;
+};
+func:text_of_private = buffer(List<uint8>->:b) never fails {
+    buffer:x = buffer_new(b.count);
+    int64:i = 0i64;
+    while (i < x.len) decreases (x.len - i) { x[i] = (<-b)[i]; i = i + 1i64; }
+    pass move(x);
+};
+// False when the engine has no room now
+func:give_engine = bool(Film->:f, FilmSound->:q, AudioEngine->:e, int64:position_us, bool->:ahead) never fails {
+    Entry:x = q.entry;
+    pick (x.kind) {
+        (SOUND_TRACK) {
+            if (q.stream != 0i64) { drop stream_close(e, q.stream); q.stream = 0i64; }
+            MediaTrack:m = raw film_track(f, x.about[0i64]);
+            int64:rate = raw between(m.rate, 1i64, 768000i64);
+            // The times of packets say what nobody should hear: what is before the first one
+            AudioTrackInfo:info = AudioTrackInfo{ codec: m.sound, rate_hz: m.rate, channels: m.channels, codec_private: raw text_of_private(@q.bytes), form: is ((raw get(f.s, F_FORM)) == 1i64) : PrivateForm.Mp4 : PrivateForm.OggOrMatroska, delay_frames: 0i64,
+                preroll_frames: ((raw between(m.preroll_us, 0i64, 10000000i64)) * rate) / 1000000i64 };
+            q.stream = raw stream_open(e, @info, x.about[2i64]);
+            if (q.stream != 0i64) { drop stream_gain(e, q.stream, q.gain); drop stream_pause(e, q.stream, true); }
+            q.jump = x.about[1i64];
+            q.begins_us = x.about[2i64];
+            q.begun = false;
+            q.until_us = x.about[2i64];
+            q.complete = false;
+            pass true;
+        },
+        (SOUND_JUMP) {
+            if (q.stream != 0i64) { if (!(raw stream_flush(e, q.stream, x.about[1i64]))) { pass false; } }
+            q.jump = x.about[0i64];
+            q.begins_us = x.about[1i64];
+            q.begun = false;
+            q.until_us = x.about[1i64];
+            q.complete = false;
+            pass true;
+        },
+        (SOUND_PACKET) {
+            if ((x.about[2i64] != f.jumps) || (q.stream == 0i64)) { pass true; }        // from before a jump, or for nobody
+            int64:time = x.about[0i64];
+            if (time - q.until_us > LONGEST_GAP) {
+                if (time - position_us > LONGEST_GAP / 2i64) { <-ahead = true; pass false; }
+                if (!(raw stream_flush(e, q.stream, position_us))) { pass false; }
+                q.until_us = position_us;
+            }
+            StreamPush:p = raw stream_push(e, q.stream, time, x.about[1i64], q.bytes[0i64...q.bytes.count]);
+            if (p == StreamPush.Full) { pass q.bytes.count > MOST_BYTES; }
+            q.until_us = time;
+            pass true;
+        },
+        (SOUND_END) {
+            if (x.about[0i64] != f.jumps) { pass true; }
+            if (q.stream != 0i64) { if (!(raw stream_end(e, q.stream))) { pass false; } }
+            q.complete = true;
+            pass true;
+        },
+        (*) { pass true; }
+    }
+};
+fixed int64:MOST_BYTES = 1000000i64;            // longer packets never fit into the engine's ring

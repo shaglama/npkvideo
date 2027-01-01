@@ -1,0 +1,186 @@
+mod:yuv;
+
+// From the brightness and the two colours that films have to the pixels of a screen: blue, green, red and 255. No colour is off by more than 1 of 255 from what the formulas of ITU-R BT.601, BT.709 and BT.2020 give.
+use "../contracts/video_types.npk".*;
+use "../../../npkimg/src/session/byte_cursor.npk".{store_le32};
+
+// How the numbers lie: each plane for itself, with half as many colours in both directions, in one, or in none; or both colours together in one plane, with 8 bits, or with 10 in the upper bits of 16
+#[derive(Copy)]
+pub enum:YuvForm = { I420; I422; I444; Nv12; P010; };
+#[derive(Copy)]
+pub struct:YuvPlanes = {
+    YuvForm:form;
+    int64:width; int64:height;
+    int64:stride; int64:color_stride;           // bytes from one row to the next
+    bool:center_x;                              // the colours are between two pixels, as in JPEG, and not at the left one
+    bool:center_y;                              // and between two rows, as is usual, and not at the upper one
+};
+pub func:half_up = int64(int64:n) pure never fails { pass (n + 1i64) >> 1i64; };
+func:halved_x = bool(YuvForm:f) pure never fails { pass (f != YuvForm.I444); };
+func:halved_y = bool(YuvForm:f) pure never fails { pass ((f == YuvForm.I420) || (f == YuvForm.Nv12) || (f == YuvForm.P010)); };
+// Bytes that a row of the colours has, in each of their planes
+pub func:color_row = int64(YuvForm:f, int64:width) pure never fails {
+    pick (f) { (YuvForm.I444) { pass width; }, (YuvForm.Nv12) { pass 2i64 * (raw half_up(width)); }, (YuvForm.P010) { pass 4i64 * (raw half_up(width)); }, (*) { pass raw half_up(width); } }
+};
+func:plane_fits = bool(int64:bytes, int64:stride, int64:row, int64:rows) pure never fails { pass ((stride >= row) && (stride <= 1073741824i64) && (bytes >= ((rows - 1i64) * stride) + row)); };
+
+// What each number is worth in a colour, with 20 fractional bits; colours come as 16ths. `zero` has what has to be taken away, and a half for rounding
+#[derive(Copy)]
+struct:YuvSums = { int64:y; int64:red_v; int64:green_u; int64:green_v; int64:blue_u; int64:red_zero; int64:green_zero; int64:blue_zero; };
+// Which formula counts when a film doesn't say: that of its time, by its height
+pub func:matrix_of = int64(ColorInfo:c, int64:height) pure never fails {
+    if ((c.matrix == 1i64) || (c.matrix == 4i64) || (c.matrix == 5i64) || (c.matrix == 6i64) || (c.matrix == 7i64) || (c.matrix == 9i64)) { pass c.matrix; }
+    if ((c.matrix == 10i64) || (c.primaries == 9i64)) { pass 9i64; }
+    pass (is (height >= 720i64) : 1i64 : 6i64);
+};
+func:sums_of = YuvSums(int64:matrix, bool:full_range, bool:ten) pure never fails {
+    int64:kr = 2126i64;                         // how bright red and blue are, in 10,000ths of white
+    int64:kb = 722i64;
+    pick (matrix) { (4i64) { kr = 3000i64; kb = 1100i64; }, (5i64, 6i64) { kr = 2990i64; kb = 1140i64; }, (7i64) { kr = 2120i64; kb = 870i64; }, (9i64) { kr = 2627i64; kb = 593i64; }, (*) { } }
+    int64:kg = 10000i64 - kr - kb;
+    int64:more = is (ten) : 4i64 : 1i64;
+    int64:most = is (ten) : 1023i64 : 255i64;
+    int64:y = is (full_range) : most : 219i64 * more;
+    int64:c = is (full_range) : most : 224i64 * more;
+    int64:one = 255i64 * 1048576i64;
+    int64:red = ((2i64 * (10000i64 - kr) * one) / 10000i64) / c;
+    int64:blue = ((2i64 * (10000i64 - kb) * one) / 10000i64) / c;
+    YuvSums:s = YuvSums{ y: one / y, red_v: red / 16i64, green_u: ((blue * kb) / kg) / 16i64, green_v: ((red * kr) / kg) / 16i64, blue_u: blue / 16i64, red_zero: 0i64, green_zero: 0i64, blue_zero: 0i64 };
+    int64:y_zero = 524288i64 - (is (full_range) : 0i64 : 16i64 * more * s.y);
+    int64:c_zero = 16i64 * 128i64 * more;
+    s.red_zero = y_zero - (c_zero * s.red_v);
+    s.green_zero = y_zero + (c_zero * (s.green_u + s.green_v));
+    s.blue_zero = y_zero - (c_zero * s.blue_u);
+    pass s;
+};
+func:as_color = uint32(int32:v) pure never fails {
+    int32:c = v >> 20i32;
+    c = is (c < 0i32) : 0i32 : c;
+    c = is (c > 255i32) : 255i32 : c;
+    pass (c =>! uint32);
+};
+func:ten_bits = int32(fixed uint8[]:p, int64:at) pure never fails { pass ((p[at] => int32) | ((p[at +% 1i64] => int32) << 8i32)) >> 6i32; };
+
+// A row of colours that lies between two others, in quarters: `part` of 4 are of the second. Of 10 bits each two bytes say one
+func:colors_between = NIL(int32[]:out, fixed uint8[]:a, fixed uint8[]:b, int64:part, int64:from, int64:step, bool:ten) never fails {
+    int64:n = out.len;
+    int32:two = part =>! int32;
+    int32:one = 4i32 -% two;
+    int64:last = (step * (n - 1i64)) + (is (ten) : 2i64 : 1i64);
+    fixed uint8[]:p = a[from...(from + last)];
+    fixed uint8[]:q = b[from...(from + last)];
+    if (ten) { for (int64:i in 0i64...n) { out[i] = (one *% (raw ten_bits(p, step *% i))) +% (two *% (raw ten_bits(q, step *% i))); } pass NIL; }
+    if (step == 1i64) { for (int64:i in 0i64...n) { out[i] = (one *% (p[i] => int32)) +% (two *% (q[i] => int32)); } pass NIL; }
+    for (int64:i in 0i64...n) { out[i] = (one *% (p[step *% i] => int32)) +% (two *% (q[step *% i] => int32)); }
+    pass NIL;
+};
+// The brightness of a row
+func:lights = NIL(int32[]:out, fixed uint8[]:line, bool:ten) never fails {
+    int64:n = out.len;
+    if (ten) { fixed uint8[]:t = line[0i64...(2i64 * n)]; for (int64:i in 0i64...n) { out[i] = raw ten_bits(t, 2i64 *% i); } pass NIL; }
+    fixed uint8[]:l = line[0i64...n];
+    for (int64:i in 0i64...n) { out[i] = l[i] => int32; }
+    pass NIL;
+};
+// One of both colours for each pixel of a row, as 16ths, from quarters for every second one. Of colours at the left pixel the right one has half of each neighbour, and of those in between each pixel has a quarter of the farther one
+func:spread = NIL(int32[]:out, fixed int32[]:c, bool:center) never fails {
+    int64:n = c.len;
+    int64:pairs = n - 1i64;
+    fixed int32[]:a = c[0i64...pairs];
+    fixed int32[]:b = c[1i64...n];
+    if (center) {
+        out[0i64] = 4i32 *% c[0i64];
+        int32[]:o = out[1i64...(1i64 + (2i64 * pairs))];
+        for (int64:i in 0i64...pairs) { int64:x = 2i64 *% i; o[x] = (3i32 *% a[i]) +% b[i]; o[x +% 1i64] = (3i32 *% b[i]) +% a[i]; }
+    }
+    else {
+        out[2i64 * pairs] = 4i32 *% c[pairs];
+        int32[]:o = out[0i64...(2i64 * pairs)];
+        for (int64:i in 0i64...pairs) { int64:x = 2i64 *% i; o[x] = 4i32 *% a[i]; o[x +% 1i64] = 2i32 *% (a[i] +% b[i]); }
+    }
+    if ((out.len & 1i64) == 0i64) { out[out.len - 1i64] = 4i32 *% c[pairs]; }
+    pass NIL;
+};
+// All of a picture. For the forms with two planes `second` has both colours, and `third` is empty. Between the places where there are colours they change evenly. False when the sizes don't fit together.
+pub func:yuv_to_bgra = bool(YuvPlanes->:p, ColorInfo:color, fixed uint8[]:first, fixed uint8[]:second, fixed uint8[]:third, uint8[]:out, int64:out_stride) never fails {
+    int64:w = p.width;
+    int64:h = p.height;
+    if ((w < 1i64) || (h < 1i64) || (w > LARGEST_SIDE) || (h > LARGEST_SIDE)) { pass false; }
+    bool:ten = (p.form == YuvForm.P010);
+    bool:both = ten || (p.form == YuvForm.Nv12);
+    int64:cw = is (raw halved_x(p.form)) : raw half_up(w) : w;
+    int64:ch = is (raw halved_y(p.form)) : raw half_up(h) : h;
+    int64:row = raw color_row(p.form, w);
+    if (!(raw plane_fits(first.len, p.stride, is (ten) : 2i64 * w : w, h))) { pass false; }
+    if ((!(raw plane_fits(second.len, p.color_stride, row, ch))) || ((!both) && (!(raw plane_fits(third.len, p.color_stride, row, ch))))) { pass false; }
+    if (!(raw plane_fits(out.len, out_stride, 4i64 * w, h))) { pass false; }
+    YuvSums:s = raw sums_of(raw matrix_of(color, h), color.full_range, ten);
+    List<int32>:us = raw zeros(cw);
+    List<int32>:vs = raw zeros(cw);
+    List<int32>:ys = raw zeros(w);
+    List<int32>:wide_u = raw zeros(w);
+    List<int32>:wide_v = raw zeros(w);
+    int64:step = is (ten) : 4i64 : (is (both) : 2i64 : 1i64);
+    int64:y = 0i64;
+    while (y < h) decreases (h - y) {
+        // Which rows of colours are next to this one, and how much of the second counts
+        int64:at = y;
+        int64:next = y;
+        int64:part = 0i64;
+        if (raw halved_y(p.form)) {
+            int64:q = (2i64 * y) - (is (p.center_y) : 1i64 : 0i64);                 // quarters of a row of colours, from the middle of the first one
+            at = raw between(q >> 2i64, 0i64, ch - 1i64);
+            next = raw between((q >> 2i64) + 1i64, 0i64, ch - 1i64);
+            part = q & 3i64;
+        }
+        fixed uint8[]:ua = second[(at * p.color_stride)...((at * p.color_stride) + row)];
+        fixed uint8[]:ub = second[(next * p.color_stride)...((next * p.color_stride) + row)];
+        drop colors_between(us[0i64...cw], ua, ub, part, 0i64, step, ten);
+        if (both) { drop colors_between(vs[0i64...cw], ua, ub, part, is (ten) : 2i64 : 1i64, step, ten); }
+        else { drop colors_between(vs[0i64...cw], third[(at * p.color_stride)...((at * p.color_stride) + row)], third[(next * p.color_stride)...((next * p.color_stride) + row)], part, 0i64, 1i64, false); }
+        drop lights(ys[0i64...w], first[(y * p.stride)...((y * p.stride) + (is (ten) : 2i64 * w : w))], ten);
+        bool:each = !(raw halved_x(p.form));
+        if (each) { drop four_times(us[0i64...cw]); drop four_times(vs[0i64...cw]); }
+        else { drop spread(wide_u[0i64...w], us[0i64...cw], p.center_x); drop spread(wide_v[0i64...w], vs[0i64...cw], p.center_x); }
+        uint8[]:row_out = out[(y * out_stride)...((y * out_stride) + (4i64 * w))];
+        if (each) { drop one_row(s, ys[0i64...w], us[0i64...w], vs[0i64...w], row_out); } else { drop one_row(s, ys[0i64...w], wide_u[0i64...w], wide_v[0i64...w], row_out); }
+        y = y + 1i64;
+    }
+    pass true;
+};
+func:zeros = List<int32>(int64:n) never fails { List<int32>:l = raw list_init::<int32>(n); int64:i = 0i64; while (i < n) decreases (n - i) { drop list_push(@l, 0i32); i = i + 1i64; } pass move(l); };
+func:four_times = NIL(int32[]:c) never fails { for (int64:i in 0i64...c.len) { c[i] = 4i32 *% c[i]; } pass NIL; };
+// All of these sums are less than 2^31, whatever the numbers are: see the test of all colours
+func:one_row = NIL(YuvSums:s, fixed int32[]:ys, fixed int32[]:us, fixed int32[]:vs, uint8[]:out) never fails {
+    int64:n = ys.len;
+    fixed int32[]:u = us[0i64...n];
+    fixed int32[]:v = vs[0i64...n];
+    int32:sy = s.y =>! int32;
+    int32:red_v = s.red_v =>! int32;
+    int32:green_u = s.green_u =>! int32;
+    int32:green_v = s.green_v =>! int32;
+    int32:blue_u = s.blue_u =>! int32;
+    int32:red_zero = s.red_zero =>! int32;
+    int32:green_zero = s.green_zero =>! int32;
+    int32:blue_zero = s.blue_zero =>! int32;
+    uint8[]:all = out[0i64...(4i64 * n)];
+    if (raw lies_even(all)) {
+        uint32[]:words = #wild_slice<uint32>(all.ptr =>! wild uint32->, n);
+        for (int64:i in 0i64...n) {
+            int32:a = ys[i] *% sy;
+            uint32:red = raw as_color(a +% (v[i] *% red_v) +% red_zero);
+            uint32:green = raw as_color(a -% (u[i] *% green_u) -% (v[i] *% green_v) +% green_zero);
+            uint32:blue = raw as_color(a +% (u[i] *% blue_u) +% blue_zero);
+            words[i] = 4278190080u32 | (red << 16u32) | (green << 8u32) | blue;
+        }
+        pass NIL;
+    }
+    for (int64:i in 0i64...n) {
+        int32:a = ys[i] *% sy;
+        uint32:red = raw as_color(a +% (v[i] *% red_v) +% red_zero);
+        uint32:green = raw as_color(a -% (u[i] *% green_u) -% (v[i] *% green_v) +% green_zero);
+        uint32:blue = raw as_color(a +% (u[i] *% blue_u) +% blue_zero);
+        drop store_le32(all, 4i64 * i, 4278190080u32 | (red << 16u32) | (green << 8u32) | blue);
+    }
+    pass NIL;
+};

@@ -1,0 +1,146 @@
+mod:wp27_bench;
+
+use "../src/contracts/video_types.npk".*;
+use "../src/pixels/yuv.npk".*;
+use "../src/pixels/scale.npk".*;
+use "../src/pixels/qoi_stream.npk".*;
+use "../tools/files.npk".*;
+use "./words.npk".*;
+
+// What pictures cost. Argument: how often each thing is done. The answer: for 1920 x 1080 and then 3840 x 2160 the nanoseconds of the middle one of these tries, for copying a picture for a screen, for making one from I420, I422, I444, NV12 and P010, for making it
+// two thirds as large, and for reading a picture of a recording: a whole one, and one in which a twentieth has changed.
+func:number_in = int64(cstring:t) never fails {
+    string:s = string_from_bytes(t.ptr, t.len);
+    fixed uint8[]:b = string_bytes(s);
+    int64:v = 0i64;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { v = (10i64 * v) + ((b[i] => int64) - 48i64); i = i + 1i64; }
+    pass v;
+};
+func:middle = int64(int64[]:l) never fails {
+    int64:i = 1i64;
+    while (i < l.len) decreases (l.len - i) {
+        int64:k = i;
+        while (k > 0i64) decreases k { int64:a = l[k - 1i64]; int64:b = l[k]; if (a <= b) { break; } l[k - 1i64] = b; l[k] = a; k = k - 1i64; }
+        i = i + 1i64;
+    }
+    pass l[l.len / 2i64];
+};
+// What a program looks like: areas of one colour, lines, and something like text
+func:a_screen = NIL(uint8[]:b, int64:w, int64:h, int64:moved) never fails {
+    int64:y = 0i64;
+    while (y < h) decreases (h - y) {
+        int64:x = 0i64;
+        while (x < w) decreases (w - x) {
+            int64:c = is (y < 40i64) : 48i64 : (is (x < 300i64) : 36i64 : 250i64);
+            int64:ty = y + moved;
+            if ((x > 320i64) && (x < w - 200i64) && ((ty % 24i64) < 12i64) && (y > 200i64) && (y < (h / 10i64) + 200i64)) { c = (((x * 7919i64) ^ ((ty / 24i64) * 104729i64) ^ (ty * 31i64)) % 5i64) * 50i64; }
+            else if ((x > 320i64) && (x < w - 200i64) && ((y % 24i64) < 12i64)) { c = (((x * 7919i64) ^ (y * 31i64)) % 5i64) * 50i64; }
+            int64:at = ((y * (raw line_bytes(w))) + (4i64 * x));
+            b[at] = c =>! uint8; b[at + 1i64] = c =>! uint8; b[at + 2i64] = raw least(c + 6i64, 255i64) =>! uint8; b[at + 3i64] = 255u8;
+            x = x + 1i64;
+        }
+        y = y + 1i64;
+    }
+    pass NIL;
+};
+func:filled = buffer(int64:n, int64:low, int64:high) never fails {
+    buffer:b = buffer_new(n);
+    int64:i = 0i64;
+    int64:s = 12345i64;
+    while (i < n) decreases (n - i) { s = ((s * 1103515245i64) + 12345i64) & 1073741823i64; b[i] = (low + (((i / 7i64) + ((s >> 12i64) & 15i64)) % (high - low))) =>! uint8; i = i + 1i64; }
+    pass move(b);
+};
+func:measure = bool(int64:w, int64:h, int64:times, Out->:o) never fails {
+    buffer:y = raw filled(2i64 * w * h, 16i64, 235i64);
+    buffer:u = raw filled(2i64 * w * h, 16i64, 240i64);
+    buffer:v = raw filled(w * h, 16i64, 240i64);
+    buffer:out = buffer_new(4i64 * w * h);
+    buffer:copy = buffer_new(4i64 * w * h);
+    bool:good = true;
+    List<int64>:took = raw list_init::<int64>(64i64);
+    int64:k = 0i64;
+    while (k < times) decreases (times - k) { int64:t = mono_now(); discard(mcpy(copy[0i64...copy.len].ptr =>! wild uint8->, out[0i64...out.len].ptr =>! wild uint8->, out.len)); drop list_push(@took, mono_now() - t); k = k + 1i64; }
+    drop put64(o, raw middle(took[0i64...took.count]));
+    int64:f = 0i64;
+    while (f < 5i64) decreases (5i64 - f) {
+        YuvForm:form = YuvForm.I420;
+        int64:color = w / 2i64;
+        int64:line = w;
+        pick (f) { (1i64) { form = YuvForm.I422; }, (2i64) { form = YuvForm.I444; color = w; }, (3i64) { form = YuvForm.Nv12; color = w; }, (4i64) { form = YuvForm.P010; color = 2i64 * w; line = 2i64 * w; }, (*) { } }
+        YuvPlanes:p = YuvPlanes{ form: form, width: w, height: h, stride: line, color_stride: color, center_x: false, center_y: true };
+        drop list_clear(@took);
+        k = 0i64;
+        while (k < times) decreases (times - k) {
+            int64:t = mono_now();
+            if (!(raw yuv_to_bgra(@p, NO_COLOR_INFO, y[0i64...y.len], u[0i64...u.len], v[0i64...v.len], out[0i64...out.len], 4i64 * w))) { good = false; }
+            drop list_push(@took, mono_now() - t);
+            k = k + 1i64;
+        }
+        drop put64(o, raw middle(took[0i64...took.count]));
+        f = f + 1i64;
+    }
+    drop list_clear(@took);
+    k = 0i64;
+    while (k < times) decreases (times - k) {
+        int64:t = mono_now();
+        if (!(raw scale_bgra(out[0i64...out.len], 4i64 * w, Part{ left: 0i64, top: 0i64, width: w, height: h }, 0i64, copy[0i64...copy.len], (2i64 * w) / 3i64, (2i64 * h) / 3i64))) { good = false; }
+        drop list_push(@took, mono_now() - t);
+        k = k + 1i64;
+    }
+    drop put64(o, raw middle(took[0i64...took.count]));
+    buffer:screen = buffer_new((raw line_bytes(w)) * h);
+    QoiStream:q = raw qoi_stream(w, h);
+    List<uint8>:whole = raw list_init::<uint8>(1048576i64);
+    List<uint8>:part = raw list_init::<uint8>(1048576i64);
+    drop a_screen(screen[0i64...screen.len], w, h, 0i64);
+    drop qoi_stream_write(@q, screen[0i64...screen.len], raw line_bytes(w), true, @whole);
+    drop a_screen(screen[0i64...screen.len], w, h, 5i64);
+    drop qoi_stream_write(@q, screen[0i64...screen.len], raw line_bytes(w), false, @part);
+    List<int64>:more = raw list_init::<int64>(64i64);
+    drop list_clear(@took);
+    k = 0i64;
+    while (k < times) decreases (times - k) {
+        int64:t = mono_now();
+        if ((raw qoi_stream_read(@q, whole[0i64...whole.count])) != VideoStatus.Ok) { good = false; }
+        int64:half = mono_now();
+        if ((raw qoi_stream_read(@q, part[0i64...part.count])) != VideoStatus.Ok) { good = false; }
+        drop list_push(@took, half - t);
+        drop list_push(@more, mono_now() - half);
+        k = k + 1i64;
+    }
+    drop put64(o, raw middle(took[0i64...took.count]));
+    drop put64(o, raw middle(more[0i64...more.count]));
+    drop put64(o, whole.count);
+    drop put64(o, part.count);
+    pass good;
+};
+pub func:main = int32(cstring[]:argv) {
+    if (argv.len < 2i64) { exit 0i32; }
+    Out:o = raw out_make();
+    int64:n = raw number_in(argv[1i64]);
+    if (!(raw measure(1920i64, 1080i64, n, @o))) { exit 2i32; }
+    if (!(raw measure(3840i64, 2160i64, raw most(n / 4i64, 1i64), @o))) { exit 2i32; }
+    discard(raw write_full(STDOUT, o.bytes[0i64...o.n]));
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

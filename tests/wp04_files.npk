@@ -1,0 +1,94 @@
+mod:wp04_files;
+
+use "../src/contracts/video_types.npk".*;
+use "../src/demux/byte_source.npk".*;
+use "../src/demux/media_file.npk".*;
+use "./batch.npk".*;
+use "./words.npk".*;
+
+func:put_track = NIL(Out->:o, MediaFile->:f, int64:i) never fails {
+    MediaTrack:t = raw track_at(f, i);
+    int64[28]:v = [t.kind =>! int64, t.status =>! int64, t.id, t.video =>! int64, is (t.known_sound) : t.sound =>! int64 : -1i64, t.width, t.height, t.crop_left, t.crop_top, t.crop_right, t.crop_bottom, t.aspect_x, t.aspect_y, t.turn,
+                   t.color.matrix, t.color.primaries, t.color.transfer, is (t.color.full_range) : 1i64 : 0i64, t.rate, t.channels, t.bits, t.delay_us, t.preroll_us, t.duration_us, t.usual_us, t.language, is (t.is_default) : 1i64 : 0i64, t.private_bytes];
+    int64:k = 0i64;
+    while (k < 28i64) decreases (28i64 - k) { drop put64(o, v[k]); k = k + 1i64; }
+    List<uint8>:b = raw list_init::<uint8>(64i64);
+    drop private_of(f, i, @b);
+    drop put_text(o, b[0i64...b.count]);
+    pass NIL;
+};
+// n[0]: 0 what the file is, and its tracks; 1 packets, n[1] of them after going to time n[2] (or -1: from the beginning), with a sum of their bytes when n[3] is 1. n[4]: no read is longer than this. n[5]: bits, 1 for each track that is wanted, or 0 for all.
+// The file is a part of the one on disk, or, when that is empty, the standard input
+func:run = NIL(string:path, bool:piped) never fails {
+    FileBytes:file = raw load_file(path);
+    fixed uint8[]:b = file.bytes[0i64...file.bytes.len];
+    int64:at = 0i64;
+    while (at < b.len) decreases (b.len - at) {
+        Case:c = raw case_at(b, at);
+        at = c.to;
+        buffer:copy = buffer_new(c.to - c.from);
+        int64:i = 0i64;
+        while (i < copy.len) decreases (copy.len - i) { copy[i] = b[c.from + i]; i = i + 1i64; }
+        ByteSource:s = is (piped) : raw source_of_file(0i64) : raw source_of_bytes(move(copy));
+        s.cut = c.n[4i64];
+        MediaFile:f = raw media_open(move(s));
+        Out:o = raw out_make();
+        if (c.n[0i64] == 0i64) {
+            i = 0i64;
+            int64:n = raw track_count(@f);
+            while (i < n) decreases (n - i) { Out:q = raw out_make(); drop put_track(@q, @f, i); drop put32(@o, q.n); drop put_text(@o, q.bytes[0i64...q.n]); i = i + 1i64; }
+            drop answer(f.status =>! int64, f.kind =>! int64, raw media_duration(@f), n, o.bytes[0i64...o.n]);
+            continue;
+        }
+        if (c.n[5i64] != 0i64) { i = 0i64; while (i < (raw track_count(@f))) decreases (64i64 - i) { drop want_track(@f, i, ((c.n[5i64] >> i) & 1i64) != 0i64); i = i + 1i64; } }
+        VideoStatus:status = f.status;
+        if (c.n[2i64] >= 0i64) { status = raw media_seek(@f, c.n[2i64]); }
+        int64:left = c.n[1i64];
+        int64:count = 0i64;
+        MediaPacket:p = NO_PACKET;
+        List<uint8>:bytes = raw list_init::<uint8>(65536i64);
+        while ((status == VideoStatus.Ok) && (count < left)) decreases (left - count) {
+            status = raw media_next(@f, @p);
+            if (status != VideoStatus.Ok) { break; }
+            int64:sum = 0i64;
+            if (c.n[3i64] == 1i64) {
+                VideoStatus:r = raw media_read(@f, p, @bytes);
+                int64:k = 0i64;
+                while (k < bytes.count) decreases (bytes.count - k) { sum = ((sum * 31i64) + (bytes[k] => int64)) % 1000000007i64; k = k + 1i64; }
+                if (r != VideoStatus.Ok) { sum = -1i64 - (r =>! int64); }
+            }
+            int64[9]:v = [p.track, p.from, p.bytes + p.head_bytes, p.pts_us, p.dts_us, p.duration_us, p.discard_us, is (p.key) : 1i64 : 0i64, sum];
+            i = 0i64;
+            while (i < 9i64) decreases (9i64 - i) { drop put64(@o, v[i]); i = i + 1i64; }
+            count = count + 1i64;
+        }
+        drop answer(status =>! int64, count, f.source.reads, 0i64, o.bytes[0i64...o.n]);
+    }
+    pass NIL;
+};
+pub func:main = int32(cstring[]:argv) {
+    string:first = raw arg(argv, 1i64);
+    bool:piped = raw first.eq("pipe");
+    drop run(raw arg(argv, is (piped) : 2i64 : 1i64), piped);
+    exit 0i32;
+};
+func:failsafe = int32(Error:e) {
+    pick (e) {
+        (OutOfBounds)       { exit 94i32; },
+        (IntOverflow)       { exit 93i32; },
+        (DivByZero)         { exit 97i32; },
+        (DivOverflow)       { exit 98i32; },
+        (ShiftRange)        { exit 115i32; },
+        (LimitViolated)     { exit 109i32; },
+        (DecreasesViolated) { exit 108i32; },
+        (HeapOom)           { exit 92i32; },
+        (HeapBadRequest)    { exit 91i32; },
+        (StackExhausted)    { exit 106i32; },
+        (MachineFault)      { exit 107i32; },
+        (Unreachable)       { exit 95i32; },
+        (WildLeak)          { exit 96i32; },
+        (DriverLeak)        { exit 103i32; },
+        (*)                 { exit 99i32; }
+    }
+    exit 9i32;
+};

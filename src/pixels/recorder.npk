@@ -1,0 +1,236 @@
+mod:recorder;
+
+// Pictures of a screen as a film: a Matroska file with QOI-Stream in it. The same pictures at the same times give the same bytes, for nothing in the file says when or where it was made. It can also go into a pipe, and then lacks what
+// is only known at the end: how long it lasts, and where the table for jumping is.
+use "../contracts/video_types.npk".*;
+use "./qoi_stream.npk".*;
+
+fixed int64:KEY_EVERY = 120i64;                 // pictures: as many are read at most to get to any of them
+fixed int64:FULL = 4194304i64;                  // bytes of a cluster after which another one begins
+fixed int64:NO_PLACE = -1i64;
+
+pub struct:Recorder = {
+    VideoStatus:status;                         // Ok, or why nothing can be written any more
+    int64:file;
+    int64:origin;                               // where in the file it begins, or -1 for a pipe
+    int64:written;                              // since then
+    QoiStream:pictures;
+    int64:count; int64:since_key;
+    int64:first_us; int64:last_us;
+    List<uint8>:cluster; int64:cluster_us;      // one that isn't written yet
+    List<int64>:keys;                           // for the table: time, where its cluster is, and where in that it is
+    int64:seek_at; int64:length_at; int64:segment_at;
+};
+// A new film into an open file, which stays the caller's
+pub func:record_to = Recorder(int64:file, int64:width, int64:height) never fails {
+    bool:good = (width >= 1i64) && (height >= 1i64) && (width <= LARGEST_SIDE) && (height <= LARGEST_SIDE);
+    // What is always written at the end of a file can't be changed later
+    int64:flags = sys(72i64, file, 3i64, 0i64) ?| 1024i64;
+    int64:at = is ((flags & 1024i64) != 0i64) : NO_PLACE : sys(8i64, file, 0i64, 1i64) ?| NO_PLACE;
+    Recorder:r = Recorder{ status: is (good) : VideoStatus.Ok : VideoStatus.TooLarge, file: file, origin: at, written: 0i64, pictures: raw qoi_stream(width, height), count: 0i64, since_key: 0i64, first_us: 0i64, last_us: 0i64,
+        cluster: raw list_init::<uint8>(65536i64), cluster_us: 0i64, keys: raw list_init::<int64>(48i64), seek_at: 0i64, length_at: 0i64, segment_at: 0i64 };
+    if (!good) { pass move(r); }
+    List<uint8>:h = raw list_init::<uint8>(512i64);
+    List<uint8>:e = raw list_init::<uint8>(64i64);
+    drop number(@e, 17030i64, 1i64);                                                // EBMLVersion
+    drop number(@e, 17143i64, 1i64);                                                // EBMLReadVersion
+    drop number(@e, 17138i64, 4i64);                                                // EBMLMaxIDLength
+    drop number(@e, 17139i64, 8i64);                                                // EBMLMaxSizeLength
+    drop text(@e, 17026i64, "matroska");                                            // DocType
+    drop number(@e, 17031i64, 4i64);                                                // DocTypeVersion
+    drop number(@e, 17029i64, 2i64);                                                // DocTypeReadVersion
+    drop element(@h, 440786851i64, @e);
+    drop put_id(@h, 408125543i64);                                                  // Segment: until its end is known it goes on for ever
+    r.segment_at = h.count;
+    drop wide_size(@h, NO_PLACE);
+    r.seek_at = h.count;
+    drop empty(@h, 26i64);                                                          // room for SeekHead
+    // Info
+    drop list_clear(@e);
+    drop number(@e, 2807729i64, 1000i64);                                           // TimestampScale: microseconds
+    r.length_at = e.count;
+    drop empty(@e, 11i64);                                                          // room for Duration
+    drop text(@e, 19840i64, "npkvideo");                                            // MuxingApp
+    drop text(@e, 22337i64, "npkvideo");                                            // WritingApp
+    drop put_id(@h, 357149030i64);
+    drop wide_size(@h, e.count);
+    r.length_at = r.length_at + h.count;
+    drop add_all(@h, @e);
+    // Tracks
+    List<uint8>:track = raw list_init::<uint8>(128i64);
+    List<uint8>:picture = raw list_init::<uint8>(64i64);
+    List<uint8>:color = raw list_init::<uint8>(32i64);
+    drop number(@track, 215i64, 1i64);                                              // TrackNumber
+    drop number(@track, 29637i64, 1i64);                                            // TrackUID
+    drop number(@track, 131i64, 1i64);                                              // TrackType: pictures
+    drop number(@track, 156i64, 0i64);                                              // FlagLacing
+    drop text(@track, 134i64, "V_NPK/QOISTREAM/1");                                 // CodecID
+    drop number(@picture, 176i64, width);                                           // PixelWidth
+    drop number(@picture, 186i64, height);                                          // PixelHeight
+    drop number(@color, 21937i64, 0i64);                                            // MatrixCoefficients: red, green, blue
+    drop number(@color, 21945i64, 2i64);                                            // Range: full
+    drop number(@color, 21946i64, 13i64);                                           // TransferCharacteristics: sRGB
+    drop number(@color, 21947i64, 1i64);                                            // Primaries: BT.709
+    drop element(@picture, 21936i64, @color);
+    drop element(@track, 224i64, @picture);
+    List<uint8>:tracks = raw list_init::<uint8>(192i64);
+    drop element(@tracks, 174i64, @track);
+    drop element(@h, 374648427i64, @tracks);
+    drop put_out(@r, @h);
+    pass move(r);
+};
+// The next picture: blue, green, red and a byte that doesn't count, from top to bottom. Each has to come later than the one before.
+pub func:record_picture = VideoStatus(Recorder->:r, fixed uint8[]:bgra, int64:stride, int64:time_us) never fails {
+    if (r.status != VideoStatus.Ok) { pass r.status; }
+    int64:row = 4i64 * r.pictures.width;
+    if ((stride < row) || (stride > 1073741824i64) || (bgra.len < ((r.pictures.height - 1i64) * stride) + row)) { pass VideoStatus.Damaged; }
+    if ((time_us < 0i64) || (time_us > 4611686018427387i64) || ((r.count > 0i64) && (time_us <= r.last_us))) { pass VideoStatus.Damaged; }
+    bool:key = (r.count == 0i64) || (r.since_key >= KEY_EVERY);
+    if (key || (r.cluster.count >= FULL) || (time_us - r.cluster_us > 32767i64)) { drop end_cluster(r); r.cluster_us = time_us; }
+    if (r.status != VideoStatus.Ok) { pass r.status; }
+    if (r.count == 0i64) { r.first_us = time_us; }
+    if (key) { r.since_key = 0i64; drop list_push(@r.keys, time_us); drop list_push(@r.keys, r.written); drop list_push(@r.keys, r.cluster.count); }
+    List<uint8>:b = raw list_init::<uint8>(65536i64);
+    drop list_push(@b, 129u8);                                                      // of track 1
+    int64:since = time_us - r.cluster_us;
+    drop list_push(@b, ((since >> 8i64) & 255i64) =>! uint8);
+    drop list_push(@b, (since & 255i64) =>! uint8);
+    drop list_push(@b, is (key) : 128u8 : 0u8);
+    drop qoi_stream_write(@r.pictures, bgra, stride, key, @b);
+    drop element(@r.cluster, 163i64, @b);                                           // SimpleBlock
+    r.count = r.count + 1i64;
+    r.since_key = r.since_key + 1i64;
+    r.last_us = time_us;
+    pass r.status;
+};
+// The last picture is seen until `until_us`. Nothing can be added any more. What became of the file: Ok, or ReadError when something of it couldn't be written.
+pub func:record_end = VideoStatus(Recorder->:r, int64:until_us) never fails {
+    if (r.status != VideoStatus.Ok) { pass r.status; }
+    drop end_cluster(r);
+    List<uint8>:table = raw list_init::<uint8>(256i64);
+    int64:cues = r.written;
+    int64:i = 0i64;
+    while (i + 3i64 <= r.keys.count) decreases (r.keys.count - i) {
+        List<uint8>:point = raw list_init::<uint8>(64i64);
+        List<uint8>:place = raw list_init::<uint8>(32i64);
+        drop number(@point, 179i64, r.keys[i]);                                     // CueTime
+        drop number(@place, 247i64, 1i64);                                          // CueTrack
+        drop number(@place, 241i64, r.keys[i + 1i64] - r.segment_at - 8i64);        // CueClusterPosition
+        drop number(@place, 240i64, r.keys[i + 2i64] + 10i64);                      // CueRelativePosition: behind the time of the cluster, which has 10 bytes
+        drop element(@point, 183i64, @place);
+        drop element(@table, 187i64, @point);
+        i = i + 3i64;
+    }
+    List<uint8>:o = raw list_init::<uint8>(256i64);
+    drop element(@o, 475249515i64, @table);
+    drop put_out(r, @o);
+    if (r.origin >= 0i64) {
+        int64:end_at = r.written;
+        drop list_clear(@o);
+        drop wide_size(@o, end_at - r.segment_at - 8i64);
+        drop put_over(r, r.segment_at, @o);
+        // SeekHead with one place: that of the table
+        List<uint8>:seek = raw list_init::<uint8>(32i64);
+        List<uint8>:id = raw list_init::<uint8>(4i64);
+        drop put_id(@id, 475249515i64);
+        drop element(@seek, 21419i64, @id);                                         // SeekID
+        drop put_id(@seek, 21420i64);                                               // SeekPosition
+        drop list_push(@seek, 136u8);
+        drop put_be(@seek, cues - r.segment_at - 8i64, 8i64);
+        List<uint8>:one = raw list_init::<uint8>(32i64);
+        drop element(@one, 19899i64, @seek);
+        drop list_clear(@o);
+        drop element(@o, 290298740i64, @one);
+        drop put_over(r, r.seek_at, @o);
+        drop list_clear(@o);
+        drop put_id(@o, 17545i64);                                                  // Duration
+        drop list_push(@o, 136u8);
+        drop put_be(@o, raw as_float64(raw most(until_us, r.last_us)), 8i64);
+        drop put_over(r, r.length_at, @o);
+    }
+    VideoStatus:s = r.status;
+    if (s == VideoStatus.Ok) { r.status = VideoStatus.End; }
+    pass s;
+};
+func:end_cluster = NIL(Recorder->:r) never fails {
+    if (r.cluster.count == 0i64) { pass NIL; }
+    List<uint8>:h = raw list_init::<uint8>(32i64);
+    drop put_id(@h, 524531317i64);
+    drop wide_size(@h, r.cluster.count + 10i64);
+    drop put_id(@h, 231i64);                                                        // Timestamp
+    drop list_push(@h, 136u8);
+    drop put_be(@h, r.cluster_us, 8i64);
+    drop put_out(r, @h);
+    drop put_out(r, @r.cluster);
+    drop list_clear(@r.cluster);
+    pass NIL;
+};
+
+// --- Elements of EBML: a number that says what it is, how long it is, and what it has
+func:put_be = NIL(List<uint8>->:o, int64:v, int64:n) never fails { int64:i = n; while (i > 0i64) decreases i { i = i - 1i64; drop list_push(o, ((v >> (8i64 * i)) & 255i64) =>! uint8); } pass NIL; };
+func:bytes_in = int64(int64:v) pure never fails { int64:n = 1i64; while ((n < 8i64) && ((v >> (8i64 * n)) != 0i64)) decreases (8i64 - n) { n = n + 1i64; } pass n; };
+func:put_id = NIL(List<uint8>->:o, int64:id) never fails { drop put_be(o, id, raw bytes_in(id)); pass NIL; };
+// With 8 bytes, whatever it is; -1 for one that nobody knows
+func:wide_size = NIL(List<uint8>->:o, int64:n) never fails { drop put_be(o, 72057594037927936i64 | (is (n < 0i64) : 72057594037927935i64 : n), 8i64); pass NIL; };
+func:put_size = NIL(List<uint8>->:o, int64:n) never fails {
+    int64:k = 1i64;
+    while ((k < 8i64) && (n >= (1i64 << (7i64 * k)) - 1i64)) decreases (8i64 - k) { k = k + 1i64; }
+    drop put_be(o, (1i64 << (7i64 * k)) | n, k);
+    pass NIL;
+};
+func:add_all = NIL(List<uint8>->:o, List<uint8>->:b) never fails { drop list_reserve(o, (<-b).count); int64:i = 0i64; while (i < (<-b).count) decreases ((<-b).count - i) { drop list_push(o, (<-b)[i]); i = i + 1i64; } pass NIL; };
+func:element = NIL(List<uint8>->:o, int64:id, List<uint8>->:b) never fails { drop put_id(o, id); drop put_size(o, (<-b).count); drop add_all(o, b); pass NIL; };
+func:number = NIL(List<uint8>->:o, int64:id, int64:v) never fails { int64:n = raw bytes_in(v); drop put_id(o, id); drop put_size(o, n); drop put_be(o, v, n); pass NIL; };
+func:text = NIL(List<uint8>->:o, int64:id, string:t) never fails {
+    fixed uint8[]:b = string_bytes(t);
+    drop put_id(o, id);
+    drop put_size(o, b.len);
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { drop list_push(o, b[i]); i = i + 1i64; }
+    pass NIL;
+};
+// n bytes, 2 to 128, that say nothing
+func:empty = NIL(List<uint8>->:o, int64:n) never fails { drop list_push(o, 236u8); drop put_size(o, n - 2i64); int64:i = 2i64; while (i < n) decreases (n - i) { drop list_push(o, 0u8); i = i + 1i64; } pass NIL; };
+// A whole number from 0 to 2^53 as the bits of a float64
+func:as_float64 = int64(int64:v) pure never fails {
+    if (v <= 0i64) { pass 0i64; }
+    int64:e = 0i64;
+    while ((e < 52i64) && ((v >> (e + 1i64)) != 0i64)) decreases (52i64 - e) { e = e + 1i64; }
+    pass ((1023i64 + e) << 52i64) | ((v << (52i64 - e)) & 4503599627370495i64);
+};
+
+func:put_out = NIL(Recorder->:r, List<uint8>->:b) never fails {
+    int64:at = 0i64;
+    int64:n = (<-b).count;
+    while ((at < n) && (r.status == VideoStatus.Ok)) decreases (n - at) {
+        fixed uint8[]:rest = (<-b)[at...n];
+        int64:some = raw written_now(r.file, rest, NO_PLACE);
+        if (some <= 0i64) { r.status = VideoStatus.ReadError; break; }
+        at = at + some;
+    }
+    r.written = r.written + at;
+    pass NIL;
+};
+func:put_over = NIL(Recorder->:r, int64:place, List<uint8>->:b) never fails {
+    int64:at = 0i64;
+    int64:n = (<-b).count;
+    while ((at < n) && (r.status == VideoStatus.Ok)) decreases (n - at) {
+        int64:some = raw written_now(r.file, (<-b)[at...n], r.origin + place + at);
+        if (some <= 0i64) { r.status = VideoStatus.ReadError; break; }
+        at = at + some;
+    }
+    pass NIL;
+};
+// How many bytes the kernel took: at least one, or 0 when it takes none any more
+func:written_now = int64(int64:file, fixed uint8[]:b, int64:place) never fails {
+    int64:tries = 0i64;
+    while (tries < 1000000i64) decreases (1000000i64 - tries) {
+        Result<int64>:r = is (place < 0i64) : sys(1i64, file, b.ptr =>! uint8->, b.len) : sys(18i64, file, b.ptr =>! uint8->, b.len, place);
+        if (!r.is_error) { pass (raw between(r.value, 0i64, b.len)); }
+        if (r.err == WouldBlock) { Span:t = Span{ seconds: 0i64, ns: 1000000i64 }; discard(sys(35i64, @t, 0i64) ?| 0i64); }
+        else if (r.err != Interrupted) { pass 0i64; }
+        tries = tries + 1i64;
+    }
+    pass 0i64;
+};
+struct:Span = { int64:seconds; int64:ns; };

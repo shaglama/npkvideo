@@ -1,0 +1,188 @@
+mod:film_memory;
+
+// What the two threads of a film share, and where it stands: words of one block (npkaudio's contracts/shared.npk). The worker reads the file and decodes; the application shows pictures, plays the sound, and says what it wants. Who writes
+// a word is said with it, and nobody else does. Nobody ever waits for the other one with a lock.
+use "../contracts/video_types.npk".*;
+use "../../../npkaudio/src/contracts/shared.npk".*;
+use "../../../npkaudio/src/contracts/audio_types.npk".{AudioCodec};
+
+// --- Single words
+pub fixed int64:F_STOP = 0i64;                  // application: 1 when nobody wants to see it any more. From then on all of this is the worker's, who gives the memory back
+pub fixed int64:F_BELL = 1i64;                  // rung by the application: there is something to do
+pub fixed int64:F_FILE = 2i64;                  // application, before anything starts: the file's number for the kernel
+pub fixed int64:F_MOST_WIDTH = 3i64;            // application: no picture has to be larger than this. 0 for any size
+pub fixed int64:F_MOST_HEIGHT = 4i64;
+pub fixed int64:F_JUMPS = 5i64;                 // application: how often it wanted to be somewhere else
+pub fixed int64:F_JUMP_TO = 6i64;
+pub fixed int64:F_JUMP_KIND = 7i64;             // a JumpKind
+pub fixed int64:F_SOUND = 8i64;                 // application: the track that should be heard, -1 for none, or -2 for the one that the file says
+pub fixed int64:F_SOUNDS = 9i64;                // application: how often another one was chosen
+pub fixed int64:F_HARDWARE = 10i64;             // application: 1 when something may come that decodes what this library can't
+pub fixed int64:F_STATUS = 16i64;               // worker: 1 more than a VideoStatus; 0 while it isn't known
+pub fixed int64:F_DURATION = 17i64;             // worker: 0 when nobody knows
+pub fixed int64:F_TRACKS = 18i64;               // worker: how many there are
+pub fixed int64:F_PICTURE = 19i64;              // worker: which one is seen, or -1
+pub fixed int64:F_SEEKABLE = 20i64;             // worker
+pub fixed int64:F_LANDED = 21i64;               // worker: how many jumps it has made
+pub fixed int64:F_LANDED_AT = 22i64;            // worker: where the last one went to
+pub fixed int64:F_OVER = 23i64;                 // worker: 1 more than the jump after which the last picture has been given
+pub fixed int64:F_TROUBLE = 24i64;              // worker: a VideoStatus, when the file couldn't be read to its end
+pub fixed int64:F_BROKEN = 25i64;               // worker: pictures that couldn't be decoded
+pub fixed int64:F_LEFT_OUT = 26i64;             // worker: pictures that were over before they could be decoded
+pub fixed int64:F_BYTES_AT = 27i64;             // worker: where the memory for the bytes of pictures is, for what decodes them somewhere else
+pub fixed int64:F_BYTES = 28i64;
+pub fixed int64:F_HEARD = 29i64;                // worker: the track whose sound it gives, or -1
+pub fixed int64:F_FORM = 30i64;                 // worker: a PrivateForm of npkaudio, for what describes the codecs of sound
+pub fixed int64:F_BYTES_LEFT = 32i64;           // application: how many of them it doesn't need any more
+
+#[derive(Copy)]
+pub enum:JumpKind = {
+    Key;                        // to the last picture at or before the time that stands alone
+    Exact;
+    Pictures;                   // exact, but only for the pictures: the sound goes on
+};
+pub func:jump_kind = JumpKind(int64:n) pure never fails { pass (is (n == 1i64) : JumpKind.Exact : (is (n == 2i64) : JumpKind.Pictures : JumpKind.Key)); };
+
+// --- What time it is in the film, so that the worker doesn't decode what is over. The application makes the first word odd, then writes the others, then makes it even
+pub fixed int64:PAGE = 40i64;
+#[derive(Copy)]
+pub struct:TimePage = { int64:jump; int64:at_us; int64:since_us; bool:playing; };       // after that many jumps it was at `at_us` when the machine was at `since_us`
+pub func:tell_time = NIL(Shared:s, TimePage:p) never fails {
+    int64:n = (raw get(s, PAGE)) | 1i64;
+    drop set(s, PAGE, n);
+    drop set(s, PAGE + 1i64, p.jump);
+    drop set(s, PAGE + 2i64, p.at_us);
+    drop set(s, PAGE + 3i64, p.since_us);
+    drop set(s, PAGE + 4i64, is (p.playing) : 1i64 : 0i64);
+    drop set(s, PAGE, n + 1i64);
+    pass NIL;
+};
+#[derive(Copy)]
+pub struct:TimeNow = { bool:known; bool:playing; int64:at_us; };                        // `known` is false when it hasn't arrived where it should be
+pub fixed TimePage:NO_PAGE = TimePage{ jump: -1i64, at_us: 0i64, since_us: 0i64, playing: false };
+// `last` is what was read the last time. That counts when the page is just being changed: the application may be stopped in the middle of it for as long as the system likes
+pub func:time_now = TimeNow(Shared:s, TimePage->:last, int64:jump, int64:now_us) never fails {
+    int64:n = raw get(s, PAGE);
+    TimePage:p = TimePage{ jump: raw get(s, PAGE + 1i64), at_us: raw get(s, PAGE + 2i64), since_us: raw get(s, PAGE + 3i64), playing: (raw get(s, PAGE + 4i64)) != 0i64 };
+    if ((n != 0i64) && ((n & 1i64) == 0i64) && ((raw get(s, PAGE)) == n)) { <-last = p; }
+    else { p = <-last; }
+    if (p.jump != jump) { pass TimeNow{ known: false, playing: false, at_us: 0i64 }; }
+    pass TimeNow{ known: true, playing: p.playing, at_us: p.at_us + (is (p.playing) : raw between((raw machine_time(now_us)) - (raw machine_time(p.since_us)), 0i64, 3600000000i64) : 0i64) };
+};
+
+// --- Tracks: written by the worker before it says F_STATUS
+fixed int64:TRACKS_AT = 64i64;
+fixed int64:TRACK_WORDS = 25i64;
+func:codec_at = VideoCodec(int64:n) pure never fails {
+    pick (n) { (1i64) { pass VideoCodec.H264; }, (2i64) { pass VideoCodec.Hevc; }, (3i64) { pass VideoCodec.Av1; }, (4i64) { pass VideoCodec.Vp9; }, (5i64) { pass VideoCodec.QoiStream; }, (6i64) { pass VideoCodec.Mjpeg; }, (*) { pass VideoCodec.Other; } }
+};
+pub func:sound_codec_at = AudioCodec(int64:n) pure never fails {
+    pick (n) {
+        (1i64) { pass AudioCodec.PcmS16; }, (2i64) { pass AudioCodec.PcmS24; }, (3i64) { pass AudioCodec.PcmS32; }, (4i64) { pass AudioCodec.PcmF32; }, (5i64) { pass AudioCodec.PcmF64; }, (6i64) { pass AudioCodec.Adpcm; },
+        (7i64) { pass AudioCodec.Flac; }, (8i64) { pass AudioCodec.Opus; }, (9i64) { pass AudioCodec.AacLc; }, (*) { pass AudioCodec.PcmU8; }
+    }
+};
+pub func:status_at = VideoStatus(int64:n) pure never fails {
+    pick (n) {
+        (0i64) { pass VideoStatus.Ok; }, (1i64) { pass VideoStatus.End; }, (2i64) { pass VideoStatus.NotThis; }, (4i64) { pass VideoStatus.Unsupported; }, (5i64) { pass VideoStatus.TooLarge; }, (6i64) { pass VideoStatus.Encrypted; },
+        (7i64) { pass VideoStatus.NeedsSeeking; }, (8i64) { pass VideoStatus.NoDecoder; }, (9i64) { pass VideoStatus.ReadError; }, (*) { pass VideoStatus.Damaged; }
+    }
+};
+pub func:put_track = NIL(Shared:s, int64:i, MediaTrack->:t) never fails {
+    int64:at = TRACKS_AT + (TRACK_WORDS * (raw between(i, 0i64, MOST_TRACKS - 1i64)));
+    int64[25]:v = [t.kind =>! int64, t.status =>! int64, t.id, t.video =>! int64, t.sound =>! int64, is (t.known_sound) : 1i64 : 0i64, t.width, t.height, t.crop_left, t.crop_top, t.crop_right, t.crop_bottom, t.aspect_x, t.aspect_y, t.turn,
+        t.color.matrix, t.color.primaries, t.color.transfer, is (t.color.full_range) : 1i64 : 0i64, t.rate, t.channels, t.duration_us, t.language, is (t.is_default) : 1i64 : 0i64, t.preroll_us];
+    int64:k = 0i64;
+    while (k < TRACK_WORDS) decreases (TRACK_WORDS - k) { drop poke(s, at + k, v[k]); k = k + 1i64; }
+    pass NIL;
+};
+pub func:get_track = MediaTrack(Shared:s, int64:i) never fails {
+    MediaTrack:t = raw no_track();
+    if ((i < 0i64) || (i >= (raw get(s, F_TRACKS))) || (i >= MOST_TRACKS)) { t.status = VideoStatus.NotThis; pass t; }
+    int64[25]:v = [];
+    int64:k = 0i64;
+    while (k < TRACK_WORDS) decreases (TRACK_WORDS - k) { v[k] = raw peek(s, TRACKS_AT + (TRACK_WORDS * i) + k); k = k + 1i64; }
+    t.kind = is (v[0i64] == 1i64) : TrackKind.Picture : (is (v[0i64] == 2i64) : TrackKind.Sound : TrackKind.Other);
+    t.status = raw status_at(v[1i64]); t.id = v[2i64]; t.video = raw codec_at(v[3i64]); t.sound = raw sound_codec_at(v[4i64]); t.known_sound = (v[5i64] != 0i64); t.width = v[6i64]; t.height = v[7i64];
+    t.crop_left = v[8i64]; t.crop_top = v[9i64]; t.crop_right = v[10i64]; t.crop_bottom = v[11i64]; t.aspect_x = v[12i64]; t.aspect_y = v[13i64]; t.turn = v[14i64];
+    t.color = ColorInfo{ matrix: v[15i64], primaries: v[16i64], transfer: v[17i64], full_range: v[18i64] != 0i64 };
+    t.rate = v[19i64]; t.channels = v[20i64]; t.duration_us = v[21i64]; t.language = v[22i64]; t.is_default = (v[23i64] != 0i64); t.preroll_us = v[24i64];
+    pass t;
+};
+
+// --- Finished pictures. One that is free is the worker's, one that is full the application's until it says that it is free again
+pub fixed int64:SLOTS = 4i64;
+fixed int64:SLOTS_AT = 1728i64;
+pub fixed int64:P_FULL = 0i64;
+pub fixed int64:P_AT = 1i64;                    // where its pixels are, and for how many words there is room
+pub fixed int64:P_ROOM = 2i64;
+pub fixed int64:P_WIDTH = 3i64;                 // pixels; a row follows the one before without a gap
+pub fixed int64:P_HEIGHT = 4i64;
+pub fixed int64:P_PTS = 5i64;
+pub fixed int64:P_DURATION = 6i64;              // 0 when nobody knows
+pub fixed int64:P_JUMP = 7i64;                  // after which jump it was made
+pub fixed int64:P_NUMBER = 8i64;                // 1 for the first one that was given
+pub func:slot_word = int64(int64:k, int64:what) pure never fails { pass SLOTS_AT + (16i64 * (raw between(k, 0i64, SLOTS - 1i64))) + what; };
+
+// --- Rings
+pub func:sound_ring = Ring(Shared:s) never fails { pass Ring{ s: s, head: 1800i64, tail: 1808i64, from: 4096i64, size: 524288i64 }; };
+pub func:picture_ring = Ring(Shared:s) never fails { pass Ring{ s: s, head: 1816i64, tail: 1824i64, from: 2048i64, size: 1024i64 }; };
+pub func:film_words = int64() pure never fails { pass 528384i64; };
+// Entries of the ring for sound have the form of npkaudio's engine_memory: put_entry, next_entry. These are their kinds
+pub fixed int64:SOUND_TRACK = 1i64;             // another track begins: which one, after which jump, and the time from which on something should be heard. Its bytes are what describes the codec
+pub fixed int64:SOUND_PACKET = 2i64;            // its time, how many samples at its end nobody should hear, and after which jump
+pub fixed int64:SOUND_JUMP = 3i64;              // after which jump, and the time from which on something should be heard
+pub fixed int64:SOUND_END = 4i64;
+// A picture for somebody else to decode
+pub fixed int64:JOB_WORDS = 8i64;
+pub fixed int64:JOB_CODEC = 1i64;               // the bytes describe the codec
+pub fixed int64:JOB_PICTURE = 2i64;
+#[derive(Copy)]
+pub struct:PictureJob = { int64:kind; int64:pts_us; int64:duration_us; bool:key; bool:again; int64:jump; int64:place; int64:bytes; };        // `again`: nothing that came before counts. `place` rises from one to the next
+pub func:put_job = bool(Shared:s, PictureJob:j) never fails {
+    Ring:r = raw picture_ring(s);
+    int64[8]:w = [j.kind, j.pts_us, j.duration_us, is (j.key) : 1i64 : 0i64, is (j.again) : 1i64 : 0i64, j.jump, j.place, j.bytes];
+    pass (raw ring_put(@r, w[0i64...JOB_WORDS]));
+};
+// The next one, without taking it. Kind 0 when there is none
+pub func:next_job = PictureJob(Shared:s) never fails {
+    PictureJob:j = PictureJob{ kind: 0i64, pts_us: 0i64, duration_us: 0i64, key: false, again: false, jump: 0i64, place: 0i64, bytes: 0i64 };
+    Ring:r = raw picture_ring(s);
+    RingState:q = raw ring_state(@r);
+    if (q.filled < JOB_WORDS) { pass j; }
+    int64[8]:w = [];
+    int64:i = 0i64;
+    while (i < JOB_WORDS) decreases (JOB_WORDS - i) { w[i] = raw peek(s, raw ring_at(@r, q.tail + i)); i = i + 1i64; }
+    pass PictureJob{ kind: w[0i64], pts_us: w[1i64], duration_us: w[2i64], key: w[3i64] != 0i64, again: w[4i64] != 0i64, jump: w[5i64], place: w[6i64], bytes: w[7i64] };
+};
+pub func:drop_job = NIL(Shared:s, PictureJob->:j) never fails {
+    Ring:r = raw picture_ring(s);
+    drop set(s, F_BYTES_LEFT, j.place + j.bytes);
+    drop set(s, r.tail, (raw get(s, r.tail)) + JOB_WORDS);
+    pass NIL;
+};
+pub func:jobs_waiting = int64(Shared:s) never fails { Ring:r = raw picture_ring(s); pass (raw ring_state(@r)).filled / JOB_WORDS; };
+// Where n bytes can go that don't go over the end of their memory: a place at or after `place`, or -1 when there is no room now, or -2 when there never is
+pub func:room_for = int64(Shared:s, int64:place, int64:n) never fails {
+    int64:size = 8i64 * (raw get(s, F_BYTES));
+    if ((n < 0i64) || (size <= 0i64) || (n > size >> 1i64)) { pass -2i64; }
+    int64:within = place % size;
+    int64:at = is (within + n > size) : place + size - within : place;
+    pass (is (at + n - (raw get(s, F_BYTES_LEFT)) > size) : -1i64 : at);
+};
+
+// --- The place of a film among those that a program shows at the same time. Each has a worker, which sleeps while there is nothing to see
+pub fixed int64:H_STOP = 0i64;                  // application: 1 when the workers should end
+fixed int64:PLACES_AT = 8i64;
+pub fixed int64:H_BELL = 0i64;                  // rung by the application
+pub fixed int64:H_FILM = 1i64;                  // application: where the film's memory is; worker: 0, when it has given that back
+pub func:place_word = int64(int64:k, int64:what) pure never fails { pass PLACES_AT + (8i64 * (raw between(k, 0i64, 255i64))) + what; };
+
+// --- Bytes of memory that is somebody else's block
+pub func:copy_to = bool(Shared:to, int64:at, fixed uint8[]:b) never fails {
+    if ((at < 0i64) || (at > (8i64 * to.count) - b.len)) { pass false; }
+    if (b.len == 0i64) { pass true; }
+    uint8[]:memory = #wild_slice<uint8>(#wild_ptr<uint8>(to.address + at), b.len);
+    discard(mmov(memory.ptr =>! wild uint8->, b.ptr =>! wild uint8->, b.len));
+    pass true;
+};

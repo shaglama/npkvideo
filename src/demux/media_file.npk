@@ -1,0 +1,154 @@
+mod:media_file;
+
+// A film, whatever kind of file it is in: what tracks there are, one packet after the other, and going to any time of it.
+use "../contracts/video_types.npk".*;
+use "./byte_source.npk".*;
+use "./mp4.npk".*;
+use "./matroska.npk".*;
+
+pub struct:MediaFile = {
+    VideoStatus:status; ContainerKind:kind;
+    ByteSource:source;
+    Mp4:mp4; Mkv:mkv;
+    int64[64]:skip_to;                          // of each track: packets in front of this place are left out, or -1
+};
+pub func:media_open = MediaFile(move ByteSource:source) never fails {
+    MediaFile:f = MediaFile{ status: VideoStatus.NotThis, kind: ContainerKind.Unknown, source: move(source), mp4: raw no_mp4(VideoStatus.NotThis), mkv: raw no_mkv(VideoStatus.NotThis), skip_to: [] };
+    int64:i = 0i64;
+    while (i < 64i64) decreases (64i64 - i) { f.skip_to[i] = -1i64; i = i + 1i64; }
+    f.mkv = raw mkv_open(@f.source);
+    if (f.mkv.status != VideoStatus.NotThis) { f.kind = ContainerKind.Matroska; f.status = f.mkv.status; pass move(f); }
+    f.mp4 = raw mp4_open(@f.source);
+    if (f.mp4.status != VideoStatus.NotThis) { f.kind = ContainerKind.Mp4; }
+    f.status = f.mp4.status;
+    pass move(f);
+};
+pub func:track_count = int64(MediaFile->:f) never fails { pass (is (f.kind == ContainerKind.Mp4) : f.mp4.tracks.count : f.mkv.tracks.count); };
+pub func:track_at = MediaTrack(MediaFile->:f, int64:i) never fails {
+    if ((i < 0i64) || (i >= (raw track_count(f)))) { MediaTrack:none = raw no_track(); none.status = VideoStatus.NotThis; pass none; }
+    pass (is (f.kind == ContainerKind.Mp4) : f.mp4.tracks[i] : f.mkv.tracks[i]);
+};
+pub func:media_duration = int64(MediaFile->:f) never fails { pass (is (f.kind == ContainerKind.Mp4) : f.mp4.duration_us : f.mkv.duration_us); };
+// Whether packets of a track are to come. At the beginning all do that can be read.
+pub func:want_track = NIL(MediaFile->:f, int64:i, bool:wanted) never fails {
+    if ((i < 0i64) || (i >= (raw track_count(f)))) { pass NIL; }
+    bool:w = wanted && ((raw track_at(f, i)).status == VideoStatus.Ok);
+    if (f.kind == ContainerKind.Mp4) { f.mp4.wanted[i] = w; } else { f.mkv.wanted[i] = w; }
+    pass NIL;
+};
+func:is_wanted = bool(MediaFile->:f, int64:i) never fails { pass (is (f.kind == ContainerKind.Mp4) : f.mp4.wanted[i] : f.mkv.wanted[i]); };
+// The first track of a kind: one that the file wants to be used, if there is one. -1 when there is none that can be read.
+pub func:usual_track = int64(MediaFile->:f, TrackKind:kind) never fails {
+    int64:found = -1i64;
+    int64:i = 0i64;
+    int64:n = raw track_count(f);
+    while (i < n) decreases (n - i) {
+        MediaTrack:t = raw track_at(f, i);
+        if ((t.kind == kind) && (t.status == VideoStatus.Ok)) { if (t.is_default) { pass i; } if (found < 0i64) { found = i; } }
+        i = i + 1i64;
+    }
+    pass found;
+};
+// The bytes that describe a track's codec
+pub func:private_of = NIL(MediaFile->:f, int64:i, List<uint8>->:out) never fails {
+    drop list_clear(out);
+    MediaTrack:t = raw track_at(f, i);
+    drop add_head(f, t.private_from, t.private_bytes, out);
+    pass NIL;
+};
+func:add_head = NIL(MediaFile->:f, int64:from, int64:bytes, List<uint8>->:out) never fails {
+    int64:k = 0i64;
+    while (k < bytes) decreases (bytes - k) { drop list_push(out, is (f.kind == ContainerKind.Mp4) : f.mp4.head[from + k] : f.mkv.head[from + k]); k = k + 1i64; }
+    pass NIL;
+};
+
+func:any_next = VideoStatus(MediaFile->:f, MediaPacket->:p) never fails {
+    if (f.kind == ContainerKind.Mp4) { pass (raw mp4_next(@f.mp4, @f.source, p)); }
+    pass (raw mkv_next(@f.mkv, @f.source, p));
+};
+// The next packet of the tracks that are wanted
+pub func:media_next = VideoStatus(MediaFile->:f, MediaPacket->:p) never fails {
+    if (f.status != VideoStatus.Ok) { pass f.status; }
+    int64:left = 4611686018427387904i64;
+    while (left > 0i64) decreases left {
+        left = left - 1i64;
+        VideoStatus:s = raw any_next(f, p);
+        if (s != VideoStatus.Ok) { pass s; }
+        MediaPacket:q = <-p;
+        if (f.skip_to[q.track & 63i64] < 0i64) { pass s; }
+        if (q.from == f.skip_to[q.track & 63i64]) { f.skip_to[q.track & 63i64] = -1i64; pass s; }
+    }
+    pass VideoStatus.End;
+};
+// The bytes of a packet. From a pipe they can only be had before the next packet is asked for.
+pub func:media_read = VideoStatus(MediaFile->:f, MediaPacket:p, List<uint8>->:out) never fails {
+    drop list_clear(out);
+    if (p.bytes > LARGEST_PACKET) { pass VideoStatus.TooLarge; }
+    if (p.bytes == 0i64) { drop add_head(f, p.head_from, p.head_bytes, out); pass VideoStatus.Ok; }
+    if (!(raw sees(@f.source, p.from, p.bytes))) { pass (is (f.source.failed) : VideoStatus.ReadError : (is (f.source.seekable || f.source.ended) : VideoStatus.End : VideoStatus.NeedsSeeking)); }
+    drop list_reserve(out, p.head_bytes + p.bytes);
+    drop add_head(f, p.head_from, p.head_bytes, out);
+    fixed uint8[]:b = f.source.held[(p.from - f.source.from)...(p.from - f.source.from + p.bytes)];
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { drop list_push(out, b[i]); i = i + 1i64; }
+    pass VideoStatus.Ok;
+};
+
+// --- Going to a time
+fixed int64:LATE = 2000000i64;                  // packets are never as far as this from their place by time
+func:start_at = NIL(MediaFile->:f, int64:place) never fails { if (f.kind == ContainerKind.Mp4) { drop mp4_start_at(@f.mp4, place); } else { drop mkv_start_at(@f.mkv, place); } pass NIL; };
+func:mark_count = int64(MediaFile->:f) never fails { pass (is (f.kind == ContainerKind.Mp4) : f.mp4.marks.count : f.mkv.marks.count); };
+func:mark_at = SeekMark(MediaFile->:f, int64:i) never fails { pass (is (f.kind == ContainerKind.Mp4) : f.mp4.marks[i] : f.mkv.marks[i]); };
+// From now on packets come that are needed for what is seen and heard at time t: those of pictures from the last key picture on that is at t or before it, those of sound from the last packet on that is at t, or before it
+// by as much as its decoder needs. In front of the first picture there is nothing: then it is that one.
+pub func:media_seek = VideoStatus(MediaFile->:f, int64:t) never fails {
+    if (f.status != VideoStatus.Ok) { pass f.status; }
+    if (!f.source.seekable) { pass VideoStatus.NeedsSeeking; }
+    int64:i = 0i64;
+    while (i < 64i64) decreases (64i64 - i) { f.skip_to[i] = -1i64; i = i + 1i64; }
+    if ((f.kind == ContainerKind.Mp4) && (!f.mp4.in_fragments)) { drop mp4_seek(@f.mp4, t); pass VideoStatus.Ok; }
+    if (f.kind == ContainerKind.Mp4) { drop mp4_know(@f.mp4, @f.source, t); } else { drop mkv_know(@f.mkv, @f.source, t); }
+    int64:n = raw mark_count(f);
+    if (n == 0i64) { pass VideoStatus.End; }
+    // The last mark that isn't behind t
+    int64:low = 0i64;
+    int64:high = n;
+    while (high - low > 1i64) decreases (high - low) { int64:middle = (low + high) >> 1i64; if ((raw mark_at(f, middle)).time_us <= t) { low = middle; } else { high = middle; } }
+    int64:step = 1i64;
+    int64:back = low;
+    while (back >= 0i64) decreases back {
+        bool:all = raw look_from(f, (raw mark_at(f, back)).place, t);
+        if (all || (back == 0i64)) { break; }
+        back = raw most(back - step, 0i64);
+        step = 2i64 * step;
+    }
+    drop start_at(f, (raw mark_at(f, raw most(back, 0i64))).place);
+    pass VideoStatus.Ok;
+};
+// Reads through packets from `place` on and remembers for each track where it has to begin. True when that is known of all
+func:look_from = bool(MediaFile->:f, int64:place, int64:t) never fails {
+    int64:n = raw track_count(f);
+    int64[64]:first = [];
+    int64:i = 0i64;
+    while (i < 64i64) decreases (64i64 - i) { f.skip_to[i] = -1i64; first[i] = -1i64; i = i + 1i64; }
+    drop start_at(f, place);
+    MediaPacket:p = NO_PACKET;
+    bool:more = true;
+    int64:left = 4611686018427387904i64;
+    while (more && (left > 0i64)) decreases left {
+        left = left - 1i64;
+        if ((raw any_next(f, @p)) != VideoStatus.Ok) { more = false; continue; }
+        int64:k = p.track & 63i64;
+        MediaTrack:q = raw track_at(f, k);
+        if (p.pts_us == NO_TIME) { continue; }
+        if (p.key) { if (first[k] < 0i64) { first[k] = p.from; } if (p.pts_us <= t - q.preroll_us) { f.skip_to[k] = p.from; } }
+        if (p.dts_us > t + LATE) { more = false; }
+    }
+    bool:all = true;
+    i = 0i64;
+    while (i < n) decreases (n - i) {
+        if (raw is_wanted(f, i)) { if (f.skip_to[i] < 0i64) { all = false; f.skip_to[i] = first[i]; } }
+        i = i + 1i64;
+    }
+    pass all;
+};

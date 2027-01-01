@@ -1,0 +1,93 @@
+mod:clock;
+
+// Where a film is. What is heard says so, as long as something is heard, for ears notice a jump sooner than eyes; and else a clock of its own, which goes on from where the sound left it. Times are microseconds: of the film, or of the
+// clock of the machine that never goes back (`now`). Nothing here asks for the time, so a test can make it up.
+use "../contracts/video_types.npk".*;
+
+// What is known before a picture is shown
+#[derive(Copy)]
+pub struct:VideoTick = {
+    int64:now_us;
+    int64:shown_at_us;                          // when what is drawn now will be seen; the same as `now_us` when nobody knows
+    int64:refresh_us;                           // from one picture of the screen to the next, or 0
+    bool:heard; int64:heard_us;                 // whether sound of this film is heard, and what time of it
+};
+pub fixed int64:SOUND_PATIENCE = 500000i64;     // so long a film that begins waits for its sound
+fixed int64:LONGEST_FILM = 9000000000000000i64;
+
+#[derive(Copy)]
+pub struct:FilmClock = {
+    int64:at_us; int64:since_us;                // at `since_us` the film was at `at_us`
+    bool:playing;
+    bool:held;                                  // it waits: for its first picture, and then for its sound
+    bool:seen; int64:seen_us;                   // since when its first picture can be seen
+    bool:by_sound;                              // whether the sound said so the last time
+};
+pub func:film_clock = FilmClock() pure never fails { pass FilmClock{ at_us: 0i64, since_us: 0i64, playing: false, held: true, seen: false, seen_us: 0i64, by_sound: false }; };
+func:film_time = int64(int64:t) pure never fails { pass raw between(t, 0i64, LONGEST_FILM); };
+// What time of the film it is at a time of the machine, if nothing is heard
+pub func:clock_at = int64(FilmClock:c, int64:when_us) pure never fails {
+    if ((!c.playing) || c.held) { pass raw film_time(c.at_us); }
+    pass raw film_time((raw film_time(c.at_us)) + (raw between((raw machine_time(when_us)) - (raw machine_time(c.since_us)), 0i64, LONGEST_FILM)));
+};
+// From now on it is at another time, and waits there until a picture of that time can be seen
+pub func:clock_jump = NIL(FilmClock->:c, int64:to_us, int64:now_us) never fails { c.at_us = raw film_time(to_us); c.since_us = now_us; c.held = true; c.seen = false; c.by_sound = false; pass NIL; };
+pub func:clock_play = NIL(FilmClock->:c, bool:playing, int64:now_us) never fails {
+    if (c.playing == playing) { pass NIL; }
+    c.at_us = raw clock_at(<-c, now_us);
+    c.since_us = now_us;
+    c.playing = playing;
+    pass NIL;
+};
+// The first picture is there
+pub func:clock_seen = NIL(FilmClock->:c, int64:now_us) never fails { if (!c.seen) { c.seen = true; c.seen_us = now_us; } pass NIL; };
+// What time of the film it will be when what is drawn now is seen. `sound` says whether the film has any that somebody listens to.
+pub func:clock_turn = int64(FilmClock->:c, VideoTick->:t, bool:sound) never fails {
+    int64:now = raw machine_time(t.now_us);
+    int64:ahead = raw between((raw machine_time(t.shown_at_us)) - now, 0i64, 1000000i64);
+    if (c.playing && t.heard && c.seen) {
+        // The sound leads. What it says now is also where the clock goes on when it falls silent
+        c.at_us = raw film_time(t.heard_us);
+        c.since_us = now;
+        c.held = false;
+        c.by_sound = true;
+        pass raw film_time(c.at_us + ahead);
+    }
+    if (c.by_sound && !t.heard) { c.by_sound = false; }
+    if (c.held && c.seen && c.playing) { if ((!sound) || (now - (raw machine_time(c.seen_us)) >= SOUND_PATIENCE)) { c.at_us = raw film_time(c.at_us); c.since_us = now; c.held = false; } }
+    pass raw clock_at(<-c, now + ahead);
+};
+// Whether a picture that should be seen at `pts_us` is the one for a screen that is seen at film time `at_us`, or an even later one is: it is due when it is nearer to this picture of the screen than to the next one
+pub func:is_due = bool(int64:pts_us, int64:at_us, int64:refresh_us) pure never fails { pass ((raw film_time(pts_us)) <= (raw film_time(at_us)) + ((raw between(refresh_us, 0i64, 1000000i64)) >> 1i64)); };
+
+// --- How well picture and sound go together. ATSC IS-191: what is heard may come up to 15 ms before what is seen, and up to 45 ms after it
+#[derive(Copy)]
+pub enum:SyncState = { Together; Early; Late; };
+pub fixed int64:MOST_EARLY = 45000i64;
+pub fixed int64:MOST_LATE = -15000i64;
+pub func:sync_of = SyncState(int64:pts_us, int64:at_us) pure never fails {
+    int64:off = (raw film_time(pts_us)) - (raw film_time(at_us));
+    if (off > MOST_EARLY) { pass SyncState.Early; }
+    if (off < MOST_LATE) { pass SyncState.Late; }
+    pass SyncState.Together;
+};
+#[derive(Copy)]
+pub struct:SyncMetrics = {
+    int64:shown;                                // pictures that were seen
+    int64:dropped;                              // that weren't, for the next one was due already
+    int64:early; int64:late;                    // of those seen, how many were outside of the window
+    int64:last_us;                              // how far the last one was from its time; above 0 it was early
+    int64:farthest_us;                          // and the one that was farthest from it
+};
+pub fixed SyncMetrics:NO_METRICS = SyncMetrics{ shown: 0i64, dropped: 0i64, early: 0i64, late: 0i64, last_us: 0i64, farthest_us: 0i64 };
+pub func:note_shown = NIL(SyncMetrics->:m, int64:pts_us, int64:at_us) never fails {
+    int64:off = (raw film_time(pts_us)) - (raw film_time(at_us));
+    SyncState:s = raw sync_of(pts_us, at_us);
+    m.shown = m.shown +% 1i64;
+    if (s == SyncState.Early) { m.early = m.early +% 1i64; }
+    if (s == SyncState.Late) { m.late = m.late +% 1i64; }
+    m.last_us = off;
+    int64:far = raw between(m.farthest_us, -LONGEST_FILM, LONGEST_FILM);
+    if ((is (off < 0i64) : -off : off) > (is (far < 0i64) : -far : far)) { m.farthest_us = off; }
+    pass NIL;
+};

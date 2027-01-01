@@ -1,0 +1,80 @@
+mod:recovery;
+
+// What becomes of a film when the process that decodes its pictures dies. That process has the driver of the graphics hardware in it, and may fall over a film that is made for that. The sound goes on meanwhile. When there is a decoder
+// again, the film goes on from the last key picture before the time that it is at. But one that brings the decoder down twice in a row isn't given to it any more: otherwise it would take the whole screen with it.
+//
+// A table and nothing else: a state and something that happens give another state and something to do.
+
+#[derive(Copy)]
+pub enum:DecodeState = {
+    Starting;                   // nothing was seen yet
+    Running;
+    Suspended;                  // the decoder is gone, and may come back
+    Unavailable;                // nothing here decodes this film
+    Blocked;                    // it has brought the decoder down twice
+    Ended;
+};
+#[derive(Copy)]
+pub enum:DecodeEvent = {
+    DecoderThere;               // one that can decode this film
+    DecoderUnfit;               // one that can't
+    DecoderLost;                // it died, or doesn't answer
+    DecoderGone;                // and there will be none any more
+    SessionMade;
+    SessionRefused;             // it can't, for want of memory for example
+    PictureDecoded;
+    PictureShown;
+    Waited;                     // longer than anyone should wait for the first decoder
+    AllShown;                   // the film is over
+    Jumped;                     // somebody wants to see another part of it
+};
+#[derive(Copy)]
+pub enum:DecodeAction = {
+    Nothing;
+    Forget;                     // all pictures that the decoder had: they are gone, and nobody has to give them back
+    MakeSession;
+    GoToClock;                  // decode from the last key picture before the clock on, and show nothing that comes before it
+    GiveUp;                     // the sound plays on alone
+};
+pub fixed int64:REFAULT_WINDOW = 300i64;        // pictures
+pub fixed int64:START_PATIENCE = 3000000i64;    // microseconds
+
+#[derive(Copy)]
+pub struct:Recovery = {
+    DecodeState:state;
+    bool:session; bool:had;                     // there is one, and there was one before
+    int64:resumes;                              // how often it has gone on after a loss
+    int64:since_resume;                         // pictures that were decoded since then
+};
+pub func:recovery = Recovery() pure never fails { pass Recovery{ state: DecodeState.Starting, session: false, had: false, resumes: 0i64, since_resume: 0i64 }; };
+pub func:is_over_with = bool(DecodeState:s) pure never fails { pass ((s == DecodeState.Unavailable) || (s == DecodeState.Blocked)); };
+// Changes `r` and says what to do
+pub func:recover = DecodeAction(Recovery->:r, DecodeEvent:e) never fails {
+    if (raw is_over_with(r.state)) { pass DecodeAction.Nothing; }
+    pick (e) {
+        (DecodeEvent.DecoderThere) { pass (is (r.session) : DecodeAction.Nothing : DecodeAction.MakeSession); },
+        (DecodeEvent.SessionMade) {
+            bool:again = r.had;
+            r.session = true;
+            r.had = true;
+            if (!again) { pass DecodeAction.Nothing; }
+            r.resumes = r.resumes +% 1i64;
+            r.since_resume = 0i64;
+            pass DecodeAction.GoToClock;
+        },
+        (DecodeEvent.PictureDecoded) { if (r.since_resume < REFAULT_WINDOW) { r.since_resume = r.since_resume + 1i64; } pass DecodeAction.Nothing; },
+        (DecodeEvent.PictureShown) { if (r.session) { r.state = DecodeState.Running; } pass DecodeAction.Nothing; },
+        (DecodeEvent.DecoderLost) {
+            bool:had = r.session;
+            r.session = false;
+            if (!had) { pass DecodeAction.Nothing; }
+            if ((r.resumes > 0i64) && (r.since_resume < REFAULT_WINDOW)) { r.state = DecodeState.Blocked; pass DecodeAction.GiveUp; }
+            if (r.state != DecodeState.Starting) { r.state = DecodeState.Suspended; }
+            pass DecodeAction.Forget;
+        },
+        (DecodeEvent.DecoderUnfit, DecodeEvent.DecoderGone, DecodeEvent.SessionRefused) { r.session = false; r.state = DecodeState.Unavailable; pass DecodeAction.GiveUp; },
+        (DecodeEvent.Waited) { if ((r.state == DecodeState.Starting) && (!r.session)) { r.state = DecodeState.Unavailable; pass DecodeAction.GiveUp; } pass DecodeAction.Nothing; },
+        (DecodeEvent.AllShown) { if (r.state == DecodeState.Running) { r.state = DecodeState.Ended; } pass DecodeAction.Nothing; },
+        (DecodeEvent.Jumped) { if (r.state == DecodeState.Ended) { r.state = DecodeState.Running; } pass DecodeAction.Nothing; }
+    }
+};

@@ -1,0 +1,131 @@
+mod:byte_source;
+
+// The bytes of a file, or of a pipe, that are looked at now. Everything else of this library asks for the bytes that it wants to see and then finds them here; nothing else reads.
+//
+// Of a file any place can be asked for. A pipe goes only forwards: what is behind the beginning of the window is gone.
+
+use "../../../npkaudio/src/contracts/shared.npk".{Shared, get};
+
+fixed int64:SYS_READ = 0i64;
+fixed int64:SYS_POLL = 7i64;
+fixed int64:SYS_LSEEK = 8i64;
+fixed int64:SYS_PREAD = 17i64;
+fixed int64:LEAST_READ = 4096i64;               // after a jump
+fixed int64:MOST_READ = 1048576i64;             // when reading goes on and on. What is asked for can be more
+
+fixed Shared:NOBODY = Shared{ address: 0i64, count: 0i64 };
+struct:PollFile = { int32:file; int16:events; int16:found; };
+// Whether a pipe has something, or has ended, within so many milliseconds
+func:has_come = bool(int64:file, int64:ms) never fails { PollFile:p = PollFile{ file: file =>! int32, events: 1i16, found: 0i16 }; pass (sys(SYS_POLL, @p, 1i64, ms) ?| 0i64) > 0i64; };
+// Whether more could be read without waiting
+pub func:source_is_ready = bool(ByteSource->:s) never fails { pass (s.seekable || s.ended || s.failed || (raw has_come(s.file, 0i64))); };
+
+pub struct:ByteSource = {
+    int64:file;                                 // its number for the kernel, or -1 when all bytes are here already
+    bool:seekable;
+    int64:size;                                 // of all of it, or -1 when nobody knows
+    buffer:held; int64:from; int64:count;       // the window: `count` bytes of the file, from `from` on
+    int64:kept;                                 // from a pipe: nothing from this place on is given up, for it is needed once more. Or -1
+    bool:ended; bool:failed;
+    bool:hurried;                               // a pipe that has nothing yet: ask again later
+    int64:ahead;                                // how much is read at once: more and more while nobody jumps
+    int64:reads;                                // how often the kernel was asked
+    int64:cut;                                  // for tests: no read gets more than some number of bytes up to this one. 0 is without
+    Shared:watch; int64:watch_word;             // a thread that waits for a pipe stops doing so when this word isn't 0 any more
+};
+pub func:source_of_bytes = ByteSource(move buffer:b) never fails {
+    int64:n = b.len;
+    pass ByteSource{ file: -1i64, seekable: true, size: n, held: move(b), from: 0i64, count: n, kept: -1i64, ended: true, failed: false, hurried: false, ahead: LEAST_READ, reads: 0i64, cut: 0i64, watch: NOBODY, watch_word: 0i64 };
+};
+// The file stays the caller's, who closes it
+pub func:source_of_file = ByteSource(int64:file) never fails {
+    int64:last = sys(SYS_LSEEK, file, 0i64, 2i64) ?| -1i64;
+    pass ByteSource{ file: file, seekable: last >= 0i64, size: last, held: buffer_new(LEAST_READ), from: 0i64, count: 0i64, kept: -1i64, ended: false, failed: false, hurried: false, ahead: LEAST_READ, reads: 0i64, cut: 0i64, watch: NOBODY, watch_word: 0i64 };
+};
+// How many of the n bytes from `at` on are in the window now: all of them, unless the file ends before, can't be read, or has gone past them.
+pub func:source_has = int64(ByteSource->:s, int64:at, int64:n) never fails {
+    if ((at < 0i64) || (n <= 0i64)) { pass 0i64; }
+    if (s.file >= 0i64) { if ((at < s.from) || (at > s.from + s.count - n)) { drop turn_to(s, at, n); } }
+    if ((at < s.from) || (at >= s.from + s.count)) { pass 0i64; }
+    int64:there = s.from + s.count - at;
+    pass (is (there < n) : there : n);
+};
+// The same, and only whether it is all of them
+pub func:sees = bool(ByteSource->:s, int64:at, int64:n) never fails { pass (raw source_has(s, at, n)) == n; };
+func:turn_to = NIL(ByteSource->:s, int64:at, int64:n) never fails {
+    if (s.failed) { pass NIL; }
+    if (s.seekable) {
+        if (at >= s.size) { pass NIL; }
+        // What the window has of it already stays
+        int64:keep = is ((at >= s.from) && (at <= s.from + s.count)) : s.from + s.count - at : -1i64;
+        s.ahead = is (keep < 0i64) : LEAST_READ : (is (s.ahead < MOST_READ) : 2i64 * s.ahead : MOST_READ);
+        drop keep_last(s, is (keep < 0i64) : 0i64 : keep, n);
+        s.from = at;
+        drop fill(s, n);
+        pass NIL;
+    }
+    if (at < s.from) { pass NIL; }
+    // Over what nobody has asked for
+    if (at > s.from + s.count) { s.kept = -1i64; }
+    while ((at > s.from + s.count) && (!s.ended) && (!s.failed) && (!s.hurried)) decreases (at - s.from - s.count) {
+        s.from = s.from + s.count;
+        s.count = 0i64;
+        int64:gap = at - s.from;
+        drop fill(s, is (gap < s.held.len) : gap : s.held.len);
+        if (s.count == 0i64) { break; }
+    }
+    if (at > s.from + s.count) { pass NIL; }
+    int64:begin = is ((s.kept >= s.from) && (s.kept < at)) : s.kept : at;
+    int64:all = n + at - begin;
+    drop keep_last(s, s.from + s.count - begin, all);
+    s.from = begin;
+    drop fill(s, all);
+    pass NIL;
+};
+// The last `keep` bytes of the window go to its beginning, and it gets room for n
+func:keep_last = NIL(ByteSource->:s, int64:keep, int64:n) never fails {
+    int64:gone = s.count - keep;
+    int64:want = is (n < s.ahead) : s.ahead : n;
+    if (want > s.held.len) {
+        buffer:more = buffer_new(want + (is (n < s.ahead) : 0i64 : n >> 2i64));
+        int64:i = 0i64;
+        while (i < keep) decreases (keep - i) { more[i] = s.held[gone + i]; i = i + 1i64; }
+        s.held = move(more);
+    }
+    else { if (gone > 0i64) {
+        int64:i = 0i64;
+        while (i < keep) decreases (keep - i) { s.held[i] = s.held[gone + i]; i = i + 1i64; }
+    } }
+    s.count = keep;
+    pass NIL;
+};
+// Reads until the window has n bytes, or there are none any more
+func:fill = NIL(ByteSource->:s, int64:n) never fails {
+    s.hurried = false;
+    int64:tries = 0i64;
+    while ((s.count < n) && (!s.ended) && (!s.failed) && (tries < 64i64)) decreases (((n - s.count) * 64i64) + (64i64 - tries)) {
+        int64:room = s.held.len - s.count;
+        // A pipe shouldn't be waited for when there is enough
+        if (s.seekable) { int64:far = is (n < s.ahead) : s.ahead - s.count : n - s.count; room = is (far < room) : far : room; }
+        else { room = is (n - s.count < room) : n - s.count : room; }
+        if (s.cut > 0i64) { int64:few = 1i64 + (((s.reads * 7919i64) + 104729i64) % s.cut); room = is (few < room) : few : room; }
+        if ((!s.seekable) && (s.watch.count > 0i64)) {
+            bool:wanted = true;
+            while (wanted && (!(raw has_come(s.file, 100i64)))) unbounded { wanted = (raw get(s.watch, s.watch_word)) == 0i64; }
+            if (!wanted) { s.failed = true; pass NIL; }
+        }
+        uint8[]:to = s.held[(s.count)...(s.count + room)];
+        s.reads = s.reads + 1i64;
+        Result<int64>:r = is (s.seekable) : sys(SYS_PREAD, s.file, to.ptr, to.len, s.from + s.count) : sys(SYS_READ, s.file, to.ptr, to.len);
+        if (r.is_error) {
+            if (r.err == Interrupted) { tries = tries + 1i64; continue; }
+            if (r.err == WouldBlock) { s.hurried = true; pass NIL; }
+            s.failed = true;
+            pass NIL;
+        }
+        if (r.value <= 0i64) { if (s.seekable) { s.size = s.from + s.count; } else { s.ended = true; s.size = s.from + s.count; } pass NIL; }
+        s.count = s.count + r.value;
+        tries = 0i64;
+    }
+    pass NIL;
+};

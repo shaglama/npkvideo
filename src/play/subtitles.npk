@@ -1,0 +1,876 @@
+mod:subtitles;
+
+// Texts that go with a film, each with the times between which it is seen: files with the extensions .vtt (WebVTT, https://www.w3.org/TR/webvtt1/) and .srt (SubRip, which nobody has ever written down). Nothing in such a file is an
+// error: what can't be read is left out, as the standard wants it. Texts are UTF-8 afterwards, whatever was there before.
+use "../contracts/video_types.npk".*;
+use "../../../npktext-bidi/src/ucd/ucd_lookup.npk".{lookup_bidi_class, BidiClass};
+use "../../../npktext-bidi/src/session/utf8_fastpath.npk".{utf8_decode_next, Utf8Step};
+
+#[derive(Copy)]
+pub enum:CueAlign = { Start; Center; End; Left; Right; };
+#[derive(Copy)]
+pub enum:CueGrowth = { Down; Leftwards; Rightwards; };      // in which direction the lines of a text follow each other; with the last two they go from top to bottom
+#[derive(Copy)]
+pub enum:PlaceAlign = { Auto; Before; Center; Behind; };
+pub fixed int64:PERCENT = 1000000i64;           // places are millionths of a percent, or of a line
+pub fixed int64:NO_PLACE_SAID = -4611686018427387904i64;
+fixed int64:FARTHEST_LINE = 1000000000000000i64;
+pub fixed int64:LARGEST_SUBTITLES = 16777216i64;
+fixed int64:LONGEST_CLASSES = 256i64;
+
+#[derive(Copy)]
+pub struct:TextPart = { int64:from; int64:bytes; };         // of Subtitles.text
+#[derive(Copy)]
+pub struct:Cue = {
+    int64:start_us; int64:end_us;
+    int64:latest_end;                           // of this one and all before it
+    int64:number;                               // which one of the file it was
+    TextPart:id;
+    TextPart:said;                              // as the file has it, with its marks
+    TextPart:text;                              // what is to be seen; lines end with 10
+    int64:first_span; int64:spans;
+    bool:right_to_left;                         // by its first letter that has a direction
+    CueGrowth:growth;
+    int64:line; bool:in_percent; PlaceAlign:line_align;             // where it is across its lines: a line of the picture, from the bottom when it is below 0, or a part of it. Or NO_PLACE_SAID
+    int64:position; PlaceAlign:position_align;                      // and where along them
+    int64:size;
+    CueAlign:align;
+    int64:region;                               // which one of the list, or -1
+};
+pub fixed int64:BOLD = 1i64;
+pub fixed int64:ITALIC = 2i64;
+pub fixed int64:UNDERLINE = 4i64;
+pub fixed int64:STRUCK = 8i64;
+pub fixed int64:RUBY = 16i64;                   // a text that has another one above it
+pub fixed int64:ABOVE = 32i64;                  // and that one
+#[derive(Copy)]
+pub struct:CueSpan = {
+    TextPart:text;
+    int64:style;
+    int64:color; int64:behind;                  // 0 when nothing is said; else alpha, red, green, blue from the highest byte on
+    TextPart:classes;                           // with a space between them, the outermost first
+    TextPart:voice; TextPart:language;
+    int64:at_us;                                // from when on it counts as said, or NO_TIME
+};
+#[derive(Copy)]
+pub struct:CueRegion = { TextPart:id; int64:width; int64:lines; int64:anchor_x; int64:anchor_y; int64:view_x; int64:view_y; bool:scrolls; };
+pub struct:Subtitles = {
+    VideoStatus:status;                         // NotThis when there isn't a single text in it
+    List<uint8>:text;
+    List<Cue>:cues;                             // by the time at which they begin
+    List<CueSpan>:spans;
+    List<CueRegion>:regions;
+};
+fixed TextPart:NO_TEXT = TextPart{ from: 0i64, bytes: 0i64 };
+fixed Cue:NEW_CUE = Cue{ start_us: 0i64, end_us: 0i64, latest_end: 0i64, number: 0i64, id: NO_TEXT, said: NO_TEXT, text: NO_TEXT, first_span: 0i64, spans: 0i64, right_to_left: false, growth: CueGrowth.Down, line: NO_PLACE_SAID, in_percent: false,
+    line_align: PlaceAlign.Before, position: NO_PLACE_SAID, position_align: PlaceAlign.Auto, size: 100000000i64, align: CueAlign.Center, region: -1i64 };
+fixed CueRegion:NEW_REGION = CueRegion{ id: NO_TEXT, width: 100000000i64, lines: 3i64, anchor_x: 0i64, anchor_y: 100000000i64, view_x: 0i64, view_y: 100000000i64, scrolls: false };
+
+// --- Small things
+func:is_space = bool(uint8:c) pure never fails { pass ((c == 32u8) || (c == 9u8) || (c == 10u8) || (c == 12u8) || (c == 13u8)); };
+func:is_digit = bool(uint8:c) pure never fails { pass ((c >= 48u8) && (c <= 57u8)); };
+func:is_letter = bool(uint8:c) pure never fails { uint8:d = c | 32u8; pass ((d >= 97u8) && (d <= 122u8)); };
+func:says = bool(fixed uint8[]:b, string:t) never fails {
+    fixed uint8[]:w = string_bytes(t);
+    if (b.len != w.len) { pass false; }
+    int64:i = 0i64;
+    while (i < w.len) decreases (w.len - i) { if (b[i] != w[i]) { pass false; } i = i + 1i64; }
+    pass true;
+};
+func:begins = bool(fixed uint8[]:b, string:t) never fails { int64:n = string_bytes(t).len; if (b.len < n) { pass false; } pass raw says(b[0i64...n], t); };
+func:skip_spaces = int64(fixed uint8[]:b, int64:at) never fails { int64:i = at; while (i < b.len) decreases (b.len - i) { if (!(raw is_space(b[i]))) { break; } i = i + 1i64; } pass i; };
+func:put_bytes_of = TextPart(List<uint8>->:text, fixed uint8[]:b) never fails {
+    TextPart:p = TextPart{ from: (<-text).count, bytes: b.len };
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) { drop list_push(text, b[i]); i = i + 1i64; }
+    pass p;
+};
+func:put_scalar = NIL(List<uint8>->:o, int64:c) never fails {
+    if (c < 128i64) { drop list_push(o, c =>! uint8); pass NIL; }
+    if (c < 2048i64) { drop list_push(o, (192i64 | (c >> 6i64)) =>! uint8); }
+    else {
+        if (c < 65536i64) { drop list_push(o, (224i64 | (c >> 12i64)) =>! uint8); }
+        else { drop list_push(o, (240i64 | (c >> 18i64)) =>! uint8); drop list_push(o, (128i64 | ((c >> 12i64) & 63i64)) =>! uint8); }
+        drop list_push(o, (128i64 | ((c >> 6i64) & 63i64)) =>! uint8);
+    }
+    drop list_push(o, (128i64 | (c & 63i64)) =>! uint8);
+    pass NIL;
+};
+// A file as good UTF-8 with 10 at the end of each line, and without 0. It may also be UTF-16 when it begins with the mark that says so
+func:clean = List<uint8>(fixed uint8[]:b) never fails {
+    List<uint8>:o = raw list_init::<uint8>(b.len + 16i64);
+    int64:at = 0i64;
+    bool:wide = (b.len >= 2i64) && (((b[0i64] == 255u8) && (b[1i64] == 254u8)) || ((b[0i64] == 254u8) && (b[1i64] == 255u8)));
+    int64:high = is (wide && (b[0i64] == 254u8)) : 0i64 : 1i64;                     // which byte of two is the higher one
+    if (wide) { at = 2i64; }
+    else if ((b.len >= 3i64) && (b[0i64] == 239u8) && (b[1i64] == 187u8) && (b[2i64] == 191u8)) { at = 3i64; }
+    bool:was_return = false;
+    while (at < b.len) decreases (b.len - at) {
+        int64:c = 65533i64;
+        if (wide) {
+            if (at + 1i64 < b.len) { c = raw unit_at(b, at, high); }
+            at = at + 2i64;
+            if ((c >= 55296i64) && (c < 57344i64)) {
+                int64:low = is ((c < 56320i64) && (at + 1i64 < b.len)) : raw unit_at(b, at, high) : 0i64;
+                if ((low >= 56320i64) && (low < 57344i64)) { c = 65536i64 + ((c - 55296i64) << 10i64) + (low - 56320i64); at = at + 2i64; } else { c = 65533i64; }
+            }
+        }
+        else if (b[at] < 128u8) { c = b[at] => int64; at = at + 1i64; }
+        else {
+            Utf8Step:s = raw utf8_decode_next(b, at);
+            c = s.cp => int64;
+            at = at + (raw most(s.len => int64, 1i64));
+        }
+        if (c == 0i64) { c = 65533i64; }
+        if ((c == 10i64) && was_return) { was_return = false; continue; }
+        was_return = (c == 13i64);
+        drop put_scalar(@o, is (was_return) : 10i64 : c);
+    }
+    pass move(o);
+};
+func:unit_at = int64(fixed uint8[]:b, int64:at, int64:high) never fails { pass ((b[at + high] => int64) << 8i64) | (b[at + 1i64 - high] => int64); };
+
+// The names of characters that HTML 4 has, and that people write in such files; with - in front of those that need a ; behind them
+func:names_at = string(int64:k) pure never fails {
+    pick (k) {
+        (0i64) { pass "AElig 198 AMP 38 Aacute 193 Acirc 194 Agrave 192 -Alpha 913 Aring 197 Atilde 195 Auml 196 -Beta 914 COPY 169 Ccedil 199 -Chi 935 -Dagger 8225 -Delta 916 ETH 208 Eacute 201 Ecirc 202 Egrave 200 -Epsilon 917"; },
+        (1i64) { pass "-Eta 919 Euml 203 GT 62 -Gamma 915 Iacute 205 Icirc 206 Igrave 204 -Iota 921 Iuml 207 -Kappa 922 LT 60 -Lambda 923 -Mu 924 Ntilde 209 -Nu 925 -OElig 338 Oacute 211 Ocirc 212 Ograve 210 -Omega 937"; },
+        (2i64) { pass "-Omicron 927 Oslash 216 Otilde 213 Ouml 214 -Phi 934 -Pi 928 -Prime 8243 -Psi 936 QUOT 34 REG 174 -Rho 929 -Scaron 352 -Sigma 931 THORN 222 -Tau 932 -Theta 920 Uacute 218 Ucirc 219 Ugrave 217 -Upsilon 933"; },
+        (3i64) { pass "Uuml 220 -Xi 926 Yacute 221 -Yuml 376 -Zeta 918 aacute 225 acirc 226 acute 180 aelig 230 agrave 224 -alefsym 8501 -alpha 945 amp 38 -and 8743 -ang 8736 -apos 39 aring 229 -asymp 8776 atilde 227 auml 228"; },
+        (4i64) { pass "-bdquo 8222 -beta 946 brvbar 166 -bull 8226 -cap 8745 ccedil 231 cedil 184 cent 162 -chi 967 -circ 710 -clubs 9827 -cong 8773 copy 169 -crarr 8629 -cup 8746 curren 164 -dArr 8659 -dagger 8224 -darr 8595"; },
+        (5i64) { pass "deg 176 -delta 948 -diams 9830 divide 247 eacute 233 ecirc 234 egrave 232 -empty 8709 -emsp 8195 -ensp 8194 -epsilon 949 -equiv 8801 -eta 951 eth 240 euml 235 -euro 8364 -exist 8707 -fnof 402 -forall 8704"; },
+        (6i64) { pass "frac12 189 frac14 188 frac34 190 -frasl 8260 -gamma 947 -ge 8805 gt 62 -hArr 8660 -harr 8596 -hearts 9829 -hellip 8230 iacute 237 icirc 238 iexcl 161 igrave 236 -image 8465 -infin 8734 -int 8747 -iota 953"; },
+        (7i64) { pass "iquest 191 -isin 8712 iuml 239 -kappa 954 -lArr 8656 -lambda 955 -lang 10216 laquo 171 -larr 8592 -lceil 8968 -ldquo 8220 -le 8804 -lfloor 8970 -lowast 8727 -loz 9674 -lrm 8206 -lsaquo 8249 -lsquo 8216"; },
+        (8i64) { pass "lt 60 macr 175 -mdash 8212 micro 181 middot 183 -minus 8722 -mu 956 -nabla 8711 nbsp 160 -ndash 8211 -ne 8800 -ni 8715 not 172 -notin 8713 -nsub 8836 ntilde 241 -nu 957 oacute 243 ocirc 244 -oelig 339"; },
+        (9i64) { pass "ograve 242 -oline 8254 -omega 969 -omicron 959 -oplus 8853 -or 8744 ordf 170 ordm 186 oslash 248 otilde 245 -otimes 8855 ouml 246 para 182 -part 8706 -permil 8240 -perp 8869 -phi 966 -pi 960 -piv 982"; },
+        (10i64) { pass "plusmn 177 pound 163 -prime 8242 -prod 8719 -prop 8733 -psi 968 quot 34 -rArr 8658 -radic 8730 -rang 10217 raquo 187 -rarr 8594 -rceil 8969 -rdquo 8221 -real 8476 reg 174 -rfloor 8971 -rho 961 -rlm 8207"; },
+        (11i64) { pass "-rsaquo 8250 -rsquo 8217 -sbquo 8218 -scaron 353 -sdot 8901 sect 167 shy 173 -sigma 963 -sigmaf 962 -sim 8764 -spades 9824 -sub 8834 -sube 8838 -sum 8721 -sup 8835 sup1 185 sup2 178 sup3 179 -supe 8839"; },
+        (12i64) { pass "szlig 223 -tau 964 -there4 8756 -theta 952 -thetasym 977 -thinsp 8201 thorn 254 -tilde 732 times 215 -trade 8482 -uArr 8657 uacute 250 -uarr 8593 ucirc 251 ugrave 249 uml 168 -upsih 978 -upsilon 965"; },
+        (13i64) { pass "uuml 252 -weierp 8472 -xi 958 yacute 253 yen 165 yuml 255 -zeta 950 -zwj 8205 -zwnj 8204"; },
+        (*) { pass ""; }
+    }
+};
+// Which character has a name, and how many bytes of `b` the name has; 0 when there is none. Without a ; the longest name that fits counts
+#[derive(Copy)]
+struct:NamedChar = { int64:scalar; int64:bytes; };
+func:named_char = NamedChar(fixed uint8[]:b) never fails {
+    NamedChar:best = NamedChar{ scalar: 0i64, bytes: 0i64 };
+    int64:n = 0i64;
+    while ((n < b.len) && (n < 9i64)) decreases (b.len - n) { if (!((raw is_letter(b[n])) || (raw is_digit(b[n])))) { break; } n = n + 1i64; }
+    bool:closed = (n < b.len) && (b[raw least(n, b.len - 1i64)] == 59u8);
+    int64:k = 0i64;
+    while (k < 14i64) decreases (14i64 - k) {
+        string:line = raw names_at(k);
+        fixed uint8[]:t = string_bytes(line);
+        int64:at = 0i64;
+        while (at < t.len) decreases (t.len - at) {
+            bool:strict = (t[at] == 45u8);
+            int64:from = is (strict) : at + 1i64 : at;
+            int64:stop = from;
+            while (stop < t.len) decreases (t.len - stop) { if (t[stop] == 32u8) { break; } stop = stop + 1i64; }
+            int64:v = 0i64;
+            int64:i = stop + 1i64;
+            while (i < t.len) decreases (t.len - i) { if (t[i] == 32u8) { break; } v = (10i64 * v) + ((t[i] => int64) - 48i64); i = i + 1i64; }
+            int64:bytes = stop - from;
+            if ((bytes <= n) && (bytes > best.bytes)) {
+                bool:same = true;
+                int64:j = 0i64;
+                while (j < bytes) decreases (bytes - j) { if (b[j] != t[from + j]) { same = false; break; } j = j + 1i64; }
+                if (same && (closed && (bytes == n))) { pass NamedChar{ scalar: v, bytes: n + 1i64 }; }
+                if (same && (!strict)) { best = NamedChar{ scalar: v, bytes: bytes }; }
+            }
+            at = i + 1i64;
+        }
+        k = k + 1i64;
+    }
+    pass best;
+};
+// What stands behind a & at `at`, into `o`; how many bytes it was. When it is nothing that is known, it is a &.
+func:put_reference = int64(fixed uint8[]:b, int64:at, List<uint8>->:o) never fails {
+    if ((at < b.len) && (b[raw least(at, b.len - 1i64)] == 35u8)) {
+        int64:i = at + 1i64;
+        bool:hex = false;
+        if (i < b.len) { if ((b[i] | 32u8) == 120u8) { hex = true; i = i + 1i64; } }
+        int64:from = i;
+        int64:v = 0i64;
+        while (i < b.len) decreases (b.len - i) {
+            uint8:c = b[i];
+            int64:d = -1i64;
+            if (raw is_digit(c)) { d = (c => int64) - 48i64; }
+            else if (hex && (raw is_letter(c)) && ((c | 32u8) <= 102u8)) { d = ((c | 32u8) => int64) - 87i64; }
+            if (d < 0i64) { break; }
+            v = raw least((v * (is (hex) : 16i64 : 10i64)) + d, 1114112i64);
+            i = i + 1i64;
+        }
+        if (i == from) { drop list_push(o, 38u8); pass 0i64; }
+        if (i < b.len) { if (b[i] == 59u8) { i = i + 1i64; } }
+        drop put_scalar(o, is ((v == 0i64) || (v > 1114111i64) || ((v >= 55296i64) && (v < 57344i64))) : 65533i64 : v);
+        pass i - at;
+    }
+    NamedChar:c = raw named_char(b[at...b.len]);
+    if (c.bytes == 0i64) { drop list_push(o, 38u8); pass 0i64; }
+    drop put_scalar(o, c.scalar);
+    pass c.bytes;
+};
+
+// --- What is said, with its marks, as a text and its parts
+struct:Mark = { int64:kind; int64:style; int64:color; int64:behind; TextPart:classes; TextPart:voice; TextPart:language; };
+fixed int64:K_ROOT = 0i64; fixed int64:K_CLASS = 1i64; fixed int64:K_ITALIC = 2i64; fixed int64:K_BOLD = 3i64; fixed int64:K_UNDER = 4i64; fixed int64:K_RUBY = 5i64; fixed int64:K_ABOVE = 6i64; fixed int64:K_VOICE = 7i64;
+fixed int64:K_LANGUAGE = 8i64; fixed int64:K_STRUCK = 9i64; fixed int64:K_FONT = 10i64; fixed int64:K_OTHER = -1i64;
+func:kind_of = int64(fixed uint8[]:n) never fails {
+    if (n.len == 1i64) { pick (n[0i64]) { (99u8) { pass K_CLASS; }, (105u8) { pass K_ITALIC; }, (98u8) { pass K_BOLD; }, (117u8) { pass K_UNDER; }, (118u8) { pass K_VOICE; }, (*) { pass K_OTHER; } } }
+    if (raw says(n, "ruby")) { pass K_RUBY; }
+    if (raw says(n, "rt")) { pass K_ABOVE; }
+    if (raw says(n, "lang")) { pass K_LANGUAGE; }
+    pass K_OTHER;
+};
+func:style_of_kind = int64(int64:k) pure never fails { pick (k) { (2i64) { pass ITALIC; }, (3i64) { pass BOLD; }, (4i64) { pass UNDERLINE; }, (5i64) { pass RUBY; }, (6i64) { pass ABOVE; }, (9i64) { pass STRUCK; }, (*) { pass 0i64; } } };
+// The colours that every reader of WebVTT knows by name
+func:color_named = int64(fixed uint8[]:n) never fails {
+    if (raw says(n, "white")) { pass 4294967295i64; }
+    if (raw says(n, "lime")) { pass 4278255360i64; }
+    if (raw says(n, "cyan")) { pass 4278255615i64; }
+    if (raw says(n, "red")) { pass 4294901760i64; }
+    if (raw says(n, "yellow")) { pass 4294967040i64; }
+    if (raw says(n, "magenta")) { pass 4294902015i64; }
+    if (raw says(n, "blue")) { pass 4278190335i64; }
+    if (raw says(n, "black")) { pass 4278190080i64; }
+    pass 0i64;
+};
+struct:SpanWriter = { List<Mark>:open; int64:at_us; };
+func:new_writer = SpanWriter() never fails {
+    SpanWriter:w = SpanWriter{ open: raw list_init::<Mark>(8i64), at_us: NO_TIME };
+    drop list_push(@w.open, Mark{ kind: K_ROOT, style: 0i64, color: 0i64, behind: 0i64, classes: NO_TEXT, voice: NO_TEXT, language: NO_TEXT });
+    pass move(w);
+};
+// Some text with the marks that are open now
+func:put_span = NIL(Subtitles->:s, SpanWriter->:w, Cue->:c, List<uint8>->:b) never fails {
+    int64:n = (<-b).count;
+    if (n == 0i64) { pass NIL; }
+    int64:top = w.open.count - 1i64;
+    TextPart:p = raw put_bytes_of(@s.text, (<-b)[0i64...n]);
+    CueSpan:x = CueSpan{ text: p, style: w.open[top].style, color: w.open[top].color, behind: w.open[top].behind, classes: w.open[top].classes, voice: w.open[top].voice, language: w.open[top].language, at_us: w.at_us };
+    drop list_push(@s.spans, x);
+    c.spans = c.spans + 1i64;
+    drop list_clear(b);
+    pass NIL;
+};
+// Texts of a cue have to stand one behind the other. What is collected for its marks goes to another list first
+struct:Notes = { List<uint8>:bytes; };
+func:open_mark = NIL(SpanWriter->:w, int64:kind) never fails {
+    int64:top = w.open.count - 1i64;
+    Mark:m = Mark{ kind: kind, style: w.open[top].style | (raw style_of_kind(kind)), color: w.open[top].color, behind: w.open[top].behind, classes: w.open[top].classes, voice: w.open[top].voice, language: w.open[top].language };
+    if (kind == K_ABOVE) { m.style = m.style & ~RUBY; }
+    drop list_push(@w.open, move(m));
+    pass NIL;
+};
+func:close_mark = NIL(SpanWriter->:w, int64:kind) never fails {
+    int64:top = w.open.count - 1i64;
+    if (top < 1i64) { pass NIL; }
+    if (w.open[top].kind == kind) { drop list_truncate(@w.open, top); }
+    // The end of <ruby> also ends the text above it
+    else if ((kind == K_RUBY) && (w.open[top].kind == K_ABOVE)) { drop list_truncate(@w.open, raw most(top - 1i64, 1i64)); }
+    pass NIL;
+};
+// <name.class.class and a word>, from behind the < on; the place behind the >
+func:read_start_mark = int64(Notes->:notes, SpanWriter->:w, fixed uint8[]:b, int64:from) never fails {
+    int64:i = from;
+    while (i < b.len) decreases (b.len - i) { uint8:c = b[i]; if ((raw is_space(c)) || (c == 46u8) || (c == 62u8)) { break; } i = i + 1i64; }
+    int64:kind = raw kind_of(b[from...i]);
+    int64:top = w.open.count - 1i64;
+    if ((kind == K_ABOVE) && (w.open[top].kind != K_RUBY)) { kind = K_OTHER; }
+    bool:known = (kind != K_OTHER);
+    if (known) { drop open_mark(w, kind); top = top + 1i64; }
+    while (i < b.len) decreases (b.len - i) {
+        if (b[i] != 46u8) { break; }
+        int64:first = i + 1i64;
+        i = first;
+        while (i < b.len) decreases (b.len - i) { uint8:c = b[i]; if ((raw is_space(c)) || (c == 46u8) || (c == 62u8)) { break; } i = i + 1i64; }
+        if (known && (i > first)) {
+            fixed uint8[]:name = b[first...i];
+            int64:color = raw color_named(name);
+            if (color != 0i64) { w.open[top].color = color; }
+            if ((name.len > 3i64) && (raw begins(name, "bg_"))) { int64:back = raw color_named(name[3i64...name.len]); if (back != 0i64) { w.open[top].behind = back; } }
+            TextPart:before = w.open[top].classes;
+            if (before.bytes + name.len < LONGEST_CLASSES) {
+                TextPart:p = TextPart{ from: notes.bytes.count, bytes: before.bytes + name.len + (is (before.bytes > 0i64) : 1i64 : 0i64) };
+                int64:k = 0i64;
+                while (k < before.bytes) decreases (before.bytes - k) { drop list_push(@notes.bytes, notes.bytes[before.from + k]); k = k + 1i64; }
+                if (before.bytes > 0i64) { drop list_push(@notes.bytes, 32u8); }
+                discard(raw put_bytes_of(@notes.bytes, name));
+                w.open[top].classes = p;
+            }
+        }
+    }
+    // The word: without spaces around it, and with single ones in it
+    List<uint8>:word = raw list_init::<uint8>(32i64);
+    while (i < b.len) decreases (b.len - i) {
+        uint8:c = b[i];
+        if (c == 62u8) { break; }
+        i = i + 1i64;
+        if (raw is_space(c)) { if (word.count > 0i64) { if (word[word.count - 1i64] != 32u8) { drop list_push(@word, 32u8); } } }
+        else if (c == 38u8) { i = i + (raw put_reference(b, i, @word)); }
+        else { drop list_push(@word, c); }
+    }
+    if (word.count > 0i64) { if (word[word.count - 1i64] == 32u8) { drop list_truncate(@word, word.count - 1i64); } }
+    if (kind == K_VOICE) { w.open[top].voice = raw put_bytes_of(@notes.bytes, word[0i64...word.count]); }
+    if (kind == K_LANGUAGE) { w.open[top].language = raw put_bytes_of(@notes.bytes, word[0i64...word.count]); }
+    pass (is (i < b.len) : i + 1i64 : i);
+};
+func:read_said = NIL(Subtitles->:s, Notes->:notes, Cue->:c, fixed uint8[]:b) never fails {
+    SpanWriter:w = raw new_writer();
+    List<uint8>:run = raw list_init::<uint8>(128i64);
+    c.first_span = s.spans.count;
+    c.text.from = s.text.count;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        uint8:x = b[i];
+        i = i + 1i64;
+        if (x == 38u8) { i = i + (raw put_reference(b, i, @run)); continue; }
+        if (x != 60u8) { drop list_push(@run, x); continue; }
+        drop put_span(s, @w, c, @run);
+        if (i >= b.len) { break; }
+        uint8:y = b[i];
+        if ((y == 47u8) || (raw is_digit(y))) {
+            int64:from = is (y == 47u8) : i + 1i64 : i;
+            i = from;
+            while (i < b.len) decreases (b.len - i) { if (b[i] == 62u8) { break; } i = i + 1i64; }
+            if (y == 47u8) { int64:kind = raw kind_of(b[from...i]); if (kind != K_OTHER) { drop close_mark(@w, kind); } }
+            else { Stamp:t = raw read_stamp(b[from...i], 0i64); if (t.good && (t.next == i - from)) { w.at_us = t.us; } }
+            i = raw least(i + 1i64, b.len);
+        }
+        else { i = raw read_start_mark(notes, @w, b, i); }
+    }
+    drop put_span(s, @w, c, @run);
+    c.text.bytes = s.text.count - c.text.from;
+    pass NIL;
+};
+
+// --- Times and places
+#[derive(Copy)]
+struct:Stamp = { bool:good; int64:us; int64:next; };
+#[derive(Copy)]
+struct:Digits = { int64:value; int64:count; int64:next; };
+func:read_digits = Digits(fixed uint8[]:b, int64:at) never fails {
+    int64:i = at;
+    int64:v = 0i64;
+    while (i < b.len) decreases (b.len - i) { if (!(raw is_digit(b[i]))) { break; } v = raw least((10i64 * v) + ((b[i] => int64) - 48i64), 1000000000i64); i = i + 1i64; }
+    pass Digits{ value: v, count: i - at, next: i };
+};
+func:has_at = bool(fixed uint8[]:b, int64:at, uint8:c) never fails { if (at >= b.len) { pass false; } pass (b[at] == c); };
+// "collect a WebVTT timestamp"
+func:read_stamp = Stamp(fixed uint8[]:b, int64:at) never fails {
+    Stamp:no = Stamp{ good: false, us: 0i64, next: at };
+    Digits:one = raw read_digits(b, at);
+    if (one.count == 0i64) { pass no; }
+    bool:hours = (one.count != 2i64) || (one.value > 59i64);
+    if (!(raw has_at(b, one.next, 58u8))) { pass no; }
+    Digits:two = raw read_digits(b, one.next + 1i64);
+    if (two.count != 2i64) { pass no; }
+    int64:h = 0i64;
+    int64:m = one.value;
+    int64:s = two.value;
+    int64:next = two.next;
+    if (hours || (raw has_at(b, next, 58u8))) {
+        if (!(raw has_at(b, next, 58u8))) { pass no; }
+        Digits:three = raw read_digits(b, next + 1i64);
+        if (three.count != 2i64) { pass no; }
+        h = one.value;
+        m = two.value;
+        s = three.value;
+        next = three.next;
+    }
+    if (!(raw has_at(b, next, 46u8))) { pass no; }
+    Digits:part = raw read_digits(b, next + 1i64);
+    if ((part.count != 3i64) || (m > 59i64) || (s > 59i64)) { pass no; }
+    pass Stamp{ good: true, us: (((((h * 60i64) + m) * 60i64) + s) * 1000000i64) + (part.value * 1000i64), next: part.next };
+};
+// A number with a point, as millionths; at most `highest`, and without a point when there is no digit on both of its sides
+#[derive(Copy)]
+struct:Places = { bool:good; int64:value; int64:next; };
+func:read_places = Places(fixed uint8[]:b, int64:at, int64:highest) never fails {
+    Places:p = Places{ good: false, value: 0i64, next: at };
+    int64:i = at;
+    while (i < b.len) decreases (b.len - i) { if (!(raw is_digit(b[i]))) { break; } p.value = raw least((10i64 * p.value) + ((b[i] => int64) - 48i64), highest / PERCENT + 1i64); i = i + 1i64; }
+    if (i == at) { pass p; }
+    p.value = p.value * PERCENT;
+    if (raw has_at(b, i, 46u8)) {
+        int64:from = i + 1i64;
+        int64:worth = PERCENT / 10i64;
+        i = from;
+        while (i < b.len) decreases (b.len - i) { if (!(raw is_digit(b[i]))) { break; } p.value = p.value + (worth * ((b[i] => int64) - 48i64)); if ((worth == 0i64) && (b[i] != 48u8) && (p.value == highest)) { p.value = highest + 1i64; } worth = worth / 10i64; i = i + 1i64; }
+        if (i == from) { pass p; }
+    }
+    p.good = true;
+    p.next = i;
+    pass p;
+};
+// "parse a percentage string": from 0 to 100, and nothing behind the %
+func:read_percent = Places(fixed uint8[]:b) never fails {
+    Places:p = raw read_places(b, 0i64, 100i64 * PERCENT);
+    if (p.good) { p.good = (raw has_at(b, p.next, 37u8)) && (p.next + 1i64 == b.len) && (p.value <= 100i64 * PERCENT); }
+    pass p;
+};
+func:find_byte = int64(fixed uint8[]:b, uint8:c, int64:from) never fails { int64:i = from; while (i < b.len) decreases (b.len - i) { if (b[i] == c) { pass i; } i = i + 1i64; } pass b.len; };
+// Where the next word without spaces begins and ends; from is b.len when there is none
+func:next_word = TextPart(fixed uint8[]:b, int64:at) never fails {
+    int64:from = raw skip_spaces(b, at);
+    int64:i = from;
+    while (i < b.len) decreases (b.len - i) { if (raw is_space(b[i])) { break; } i = i + 1i64; }
+    pass TextPart{ from: from, bytes: i - from };
+};
+func:read_settings = NIL(Subtitles->:s, Cue->:c, fixed uint8[]:b, int64:at) never fails {
+    int64:i = at;
+    while (i < b.len) decreases (b.len - i) {
+        TextPart:w = raw next_word(b, i);
+        if (w.bytes == 0i64) { break; }
+        i = w.from + w.bytes;
+        fixed uint8[]:t = b[w.from...i];
+        int64:colon = raw find_byte(t, 58u8, 0i64);
+        if ((colon == 0i64) || (colon >= t.len - 1i64)) { continue; }
+        fixed uint8[]:name = t[0i64...colon];
+        fixed uint8[]:value = t[(colon + 1i64)...t.len];
+        int64:comma = raw find_byte(value, 44u8, 0i64);
+        fixed uint8[]:head = value[0i64...comma];
+        fixed uint8[]:tail = value[(raw least(comma + 1i64, value.len))...value.len];
+        bool:two = (comma < value.len);
+        if (raw says(name, "region")) { c.region = raw region_named(s, value); }
+        else if (raw says(name, "vertical")) { if (raw says(value, "rl")) { c.growth = CueGrowth.Leftwards; } else if (raw says(value, "lr")) { c.growth = CueGrowth.Rightwards; } }
+        else if (raw says(name, "line")) { drop read_line_setting(c, head, tail, two); }
+        else if (raw says(name, "position")) {
+            Places:p = raw read_percent(head);
+            PlaceAlign:a = PlaceAlign.Auto;
+            if (two) { if (raw says(tail, "line-left")) { a = PlaceAlign.Before; } else if (raw says(tail, "center")) { a = PlaceAlign.Center; } else if (raw says(tail, "line-right")) { a = PlaceAlign.Behind; } else { p.good = false; } }
+            if (p.good) { c.position = p.value; c.position_align = a; }
+        }
+        else if (raw says(name, "size")) { Places:p = raw read_percent(value); if (p.good) { c.size = p.value; } }
+        else if (raw says(name, "align")) {
+            if (raw says(value, "start")) { c.align = CueAlign.Start; } else if (raw says(value, "center")) { c.align = CueAlign.Center; } else if (raw says(value, "end")) { c.align = CueAlign.End; }
+            else if (raw says(value, "left")) { c.align = CueAlign.Left; } else if (raw says(value, "right")) { c.align = CueAlign.Right; }
+        }
+    }
+    if ((c.line != NO_PLACE_SAID) || (c.size != 100i64 * PERCENT) || (c.growth != CueGrowth.Down)) { c.region = -1i64; }
+    pass NIL;
+};
+func:read_line_setting = NIL(Cue->:c, fixed uint8[]:head, fixed uint8[]:tail, bool:two) never fails {
+    if (head.len == 0i64) { pass NIL; }
+    PlaceAlign:a = c.line_align;
+    if (two) { if (raw says(tail, "start")) { a = PlaceAlign.Before; } else if (raw says(tail, "center")) { a = PlaceAlign.Center; } else if (raw says(tail, "end")) { a = PlaceAlign.Behind; } else { pass NIL; } }
+    bool:percent = (head[head.len - 1i64] == 37u8);
+    Places:p = raw read_percent(head);
+    if (!percent) {
+        bool:below = (head[0i64] == 45u8);
+        p = raw read_places(head, is (below) : 1i64 : 0i64, FARTHEST_LINE);
+        p.good = p.good && (p.next == head.len);
+        p.value = raw least(p.value, FARTHEST_LINE);
+        if (below) { p.value = -p.value; }
+    }
+    if (!p.good) { pass NIL; }
+    c.line = p.value;
+    c.in_percent = percent;
+    c.line_align = a;
+    pass NIL;
+};
+func:region_named = int64(Subtitles->:s, fixed uint8[]:id) never fails {
+    int64:i = s.regions.count;
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        TextPart:p = s.regions[i].id;
+        if (p.bytes == id.len) { bool:same = true; int64:k = 0i64; while (k < id.len) decreases (id.len - k) { if (s.text[p.from + k] != id[k]) { same = false; break; } k = k + 1i64; } if (same) { pass i; } }
+    }
+    pass -1i64;
+};
+// "x%,y%"
+func:read_pair = bool(fixed uint8[]:v, int64->:x, int64->:y) never fails {
+    int64:comma = raw find_byte(v, 44u8, 0i64);
+    if (comma == v.len) { pass false; }
+    Places:a = raw read_percent(v[0i64...comma]);
+    Places:b = raw read_percent(v[(comma + 1i64)...v.len]);
+    if (a.good && b.good) { <-x = a.value; <-y = b.value; }
+    pass (a.good && b.good);
+};
+func:read_region = NIL(Subtitles->:s, fixed uint8[]:b) never fails {
+    CueRegion:r = NEW_REGION;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        TextPart:w = raw next_word(b, i);
+        if (w.bytes == 0i64) { break; }
+        i = w.from + w.bytes;
+        fixed uint8[]:t = b[w.from...i];
+        int64:colon = raw find_byte(t, 58u8, 0i64);
+        if ((colon == 0i64) || (colon >= t.len - 1i64)) { continue; }
+        fixed uint8[]:name = t[0i64...colon];
+        fixed uint8[]:value = t[(colon + 1i64)...t.len];
+        if (raw says(name, "id")) { r.id = raw put_bytes_of(@s.text, value); }
+        else if (raw says(name, "width")) { Places:p = raw read_percent(value); if (p.good) { r.width = p.value; } }
+        else if (raw says(name, "lines")) { Places:p = raw read_places(value, 0i64, FARTHEST_LINE); if (p.good && (p.next == value.len) && ((raw find_byte(value, 46u8, 0i64)) == value.len)) { r.lines = p.value / PERCENT; } }
+        else if (raw says(name, "regionanchor")) { discard(raw read_pair(value, @r.anchor_x, @r.anchor_y)); }
+        else if (raw says(name, "viewportanchor")) { discard(raw read_pair(value, @r.view_x, @r.view_y)); }
+        else if (raw says(name, "scroll")) { if (raw says(value, "up")) { r.scrolls = true; } }
+    }
+    drop list_push(@s.regions, r);
+    pass NIL;
+};
+
+// --- Files
+func:line_end = int64(fixed uint8[]:b, int64:at) never fails { pass raw find_byte(b, 10u8, at); };
+func:arrow_in = int64(fixed uint8[]:b, int64:from, int64:stop) never fails { int64:i = from; while (i + 2i64 < stop) decreases (stop - i) { if ((b[i] == 45u8) && (b[i + 1i64] == 45u8) && (b[i + 2i64] == 62u8)) { pass i; } i = i + 1i64; } pass -1i64; };
+// "collect WebVTT cue timings and settings"
+func:read_timing = bool(Subtitles->:s, Cue->:c, fixed uint8[]:b) never fails {
+    Stamp:a = raw read_stamp(b, raw skip_spaces(b, 0i64));
+    if (!a.good) { pass false; }
+    int64:i = raw skip_spaces(b, a.next);
+    if (!((raw has_at(b, i, 45u8)) && (raw has_at(b, i + 1i64, 45u8)) && (raw has_at(b, i + 2i64, 62u8)))) { pass false; }
+    Stamp:z = raw read_stamp(b, raw skip_spaces(b, i + 3i64));
+    if (!z.good) { pass false; }
+    c.start_us = a.us;
+    c.end_us = z.us;
+    drop read_settings(s, c, b, z.next);
+    pass true;
+};
+// "collect a WebVTT block", from `at` on; the place where the next one begins
+func:read_block = int64(Subtitles->:s, Notes->:notes, fixed uint8[]:b, int64:at, bool:in_header) never fails {
+    int64:position = at;
+    int64:before = at;
+    int64:lines = 0i64;
+    int64:from = at;                            // what has been collected: lines from here to there
+    int64:stop = at;
+    bool:seen_arrow = false;
+    bool:is_cue = false;
+    bool:is_style = false;
+    bool:is_region = false;
+    Cue:c = NEW_CUE;
+    bool:more = true;
+    while (more) decreases (b.len + 1i64 - position) {
+        int64:start = position;
+        int64:end_of_line = raw line_end(b, position);
+        lines = lines + 1i64;
+        bool:last = (end_of_line >= b.len);
+        position = is (last) : b.len : end_of_line + 1i64;
+        if ((raw arrow_in(b, start, end_of_line)) >= 0i64) {
+            if (in_header || (!((lines == 1i64) || ((lines == 2i64) && (!seen_arrow))))) { position = before; break; }
+            seen_arrow = true;
+            before = position;
+            c = NEW_CUE;
+            is_cue = raw read_timing(s, @c, b[start...end_of_line]);
+            if (is_cue) { c.id = raw put_bytes_of(@s.text, b[from...stop]); from = position; stop = position; }
+        }
+        else if (start == end_of_line) { break; }
+        else {
+            if ((!in_header) && (lines == 2i64) && (s.cues.count == 0i64) && (!is_cue)) {
+                fixed uint8[]:first = b[from...stop];
+                if (raw begins(first, "STYLE")) { if ((raw skip_spaces(first, 5i64)) == first.len) { is_style = true; from = start; } }
+                else if (raw begins(first, "REGION")) { if ((raw skip_spaces(first, 6i64)) == first.len) { is_region = true; from = start; } }
+            }
+            stop = end_of_line;
+            before = position;
+        }
+        if (last) { more = false; }
+    }
+    if (is_cue) {
+        c.said = raw put_bytes_of(@s.text, b[from...(raw most(from, stop))]);
+        c.number = s.cues.count;
+        drop read_said(s, notes, @c, b[from...(raw most(from, stop))]);
+        drop list_push(@s.cues, c);
+    }
+    else if (is_region) { drop read_region(s, b[from...(raw most(from, stop))]); }
+    pass position;
+};
+func:read_vtt = NIL(Subtitles->:s, Notes->:notes, fixed uint8[]:b) never fails {
+    int64:at = raw line_end(b, 0i64);
+    if (at >= b.len) { pass NIL; }
+    at = at + 1i64;
+    if (at >= b.len) { pass NIL; }
+    at = is (b[at] != 10u8) : raw read_block(s, notes, b, at, true) : at + 1i64;
+    int64:left = b.len + 1i64;
+    while ((at < b.len) && (left > 0i64)) decreases left {
+        left = left - 1i64;
+        if (b[at] == 10u8) { at = at + 1i64; continue; }
+        at = raw read_block(s, notes, b, at, false);
+    }
+    pass NIL;
+};
+
+// 01:02:03,456 - and also with other numbers of digits, or a point
+func:read_srt_stamp = Stamp(fixed uint8[]:b, int64:at) never fails {
+    Stamp:no = Stamp{ good: false, us: 0i64, next: at };
+    int64:i = raw skip_spaces(b, at);
+    bool:below = raw has_at(b, i, 45u8);
+    Digits:h = raw read_digits(b, is (below) : i + 1i64 : i);
+    if ((h.count == 0i64) || (!(raw has_at(b, h.next, 58u8)))) { pass no; }
+    Digits:m = raw read_digits(b, h.next + 1i64);
+    if ((m.count == 0i64) || (!(raw has_at(b, m.next, 58u8)))) { pass no; }
+    Digits:s = raw read_digits(b, m.next + 1i64);
+    if ((s.count == 0i64) || (!((raw has_at(b, s.next, 44u8)) || (raw has_at(b, s.next, 46u8))))) { pass no; }
+    Digits:p = raw read_digits(b, s.next + 1i64);
+    if (p.count == 0i64) { pass no; }
+    int64:us = (((((h.value * 60i64) + m.value) * 60i64) + s.value) * 1000000i64) + (1000i64 * p.value);
+    pass Stamp{ good: true, us: is (below) : -us : us, next: p.next };
+};
+func:read_srt_timing = bool(Cue->:c, fixed uint8[]:b) never fails {
+    Stamp:a = raw read_srt_stamp(b, 0i64);
+    if (!a.good) { pass false; }
+    int64:i = raw skip_spaces(b, a.next);
+    if (!((raw has_at(b, i, 45u8)) && (raw has_at(b, i + 1i64, 45u8)) && (raw has_at(b, i + 2i64, 62u8)))) { pass false; }
+    Stamp:z = raw read_srt_stamp(b, i + 3i64);
+    if (!z.good) { pass false; }
+    c.start_us = a.us;
+    c.end_us = z.us;
+    pass true;
+};
+func:is_number_line = bool(fixed uint8[]:b) never fails { int64:i = raw skip_spaces(b, 0i64); Digits:d = raw read_digits(b, i); pass ((d.count > 0i64) && ((raw skip_spaces(b, d.next)) == b.len)); };
+// Of <font color="#102030"> or <font color=red>
+func:font_color = int64(fixed uint8[]:b) never fails {
+    int64:i = raw find_word(b, "color");
+    if (i < 0i64) { pass 0i64; }
+    i = raw skip_spaces(b, i + 5i64);
+    if (!(raw has_at(b, i, 61u8))) { pass 0i64; }
+    i = raw skip_spaces(b, i + 1i64);
+    if ((raw has_at(b, i, 34u8)) || (raw has_at(b, i, 39u8))) { i = i + 1i64; }
+    bool:number = raw has_at(b, i, 35u8);
+    if (number) { i = i + 1i64; }
+    int64:from = i;
+    int64:v = 0i64;
+    bool:hex = true;
+    List<uint8>:name = raw list_init::<uint8>(16i64);
+    while (i < b.len) decreases (b.len - i) {
+        uint8:c = b[i];
+        if (!((raw is_letter(c)) || (raw is_digit(c)))) { break; }
+        int64:d = is (raw is_digit(c)) : (c => int64) - 48i64 : ((c | 32u8) => int64) - 87i64;
+        if (d > 15i64) { hex = false; } else if (i - from < 6i64) { v = (v << 4i64) | d; }
+        drop list_push(@name, is (raw is_digit(c)) : c : c | 32u8);
+        i = i + 1i64;
+    }
+    int64:known = raw color_named(name[0i64...name.count]);
+    if (known != 0i64) { pass known; }
+    pass (is (hex && (i - from == 6i64)) : 4278190080i64 | v : 0i64);
+};
+func:find_word = int64(fixed uint8[]:b, string:t) never fails {
+    fixed uint8[]:w = string_bytes(t);
+    int64:i = 0i64;
+    while (i + w.len <= b.len) decreases (b.len - i) {
+        int64:k = 0i64;
+        while (k < w.len) decreases (w.len - k) { if ((b[i + k] | 32u8) != w[k]) { break; } k = k + 1i64; }
+        if (k == w.len) { pass i; }
+        i = i + 1i64;
+    }
+    pass -1i64;
+};
+func:srt_kind = int64(fixed uint8[]:n) never fails {
+    if (n.len == 1i64) { pick (n[0i64] | 32u8) { (105u8) { pass K_ITALIC; }, (98u8) { pass K_BOLD; }, (117u8) { pass K_UNDER; }, (115u8) { pass K_STRUCK; }, (*) { pass K_OTHER; } } }
+    if ((n.len == 4i64) && ((raw find_word(n, "font")) == 0i64)) { pass K_FONT; }
+    pass K_OTHER;
+};
+// <i>, <b>, <u>, <s>, <font color=...> and their ends, in large letters or small ones. {\an8} and the like, which other programs write, are about where a text stands: 1 to 9 as the digits of a keyboard
+func:read_srt_said = NIL(Subtitles->:s, Cue->:c, fixed uint8[]:b) never fails {
+    SpanWriter:w = raw new_writer();
+    List<uint8>:run = raw list_init::<uint8>(128i64);
+    c.first_span = s.spans.count;
+    c.text.from = s.text.count;
+    int64:i = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        uint8:x = b[i];
+        if ((x == 123u8) && (raw has_at(b, i + 1i64, 92u8))) {
+            int64:stop = raw find_byte(b, 125u8, i);
+            if (stop < b.len) {
+                if ((raw has_at(b, i + 2i64, 97u8)) && (raw has_at(b, i + 3i64, 110u8)) && (i + 4i64 < stop)) { int64:k = (b[i + 4i64] => int64) - 48i64; if ((k >= 1i64) && (k <= 9i64)) { drop place_by_key(c, k); } }
+                i = stop + 1i64;
+                continue;
+            }
+        }
+        if (x == 60u8) {
+            int64:stop = raw find_byte(b, 62u8, i);
+            bool:closes = raw has_at(b, i + 1i64, 47u8);
+            int64:from = is (closes) : i + 2i64 : i + 1i64;
+            int64:n = from;
+            while (n < stop) decreases (stop - n) { if (!(raw is_letter(b[n]))) { break; } n = n + 1i64; }
+            int64:kind = is ((stop < b.len) && (from <= n)) : raw srt_kind(b[from...n]) : K_OTHER;
+            if ((kind != K_OTHER) && ((n == stop) || (raw is_space(b[n])))) {
+                drop put_span(s, @w, c, @run);
+                if (closes) {
+                    // Its end, also when others that are inside of it are still open
+                    int64:k = w.open.count - 1i64;
+                    while (k > 0i64) decreases k { if (w.open[k].kind == kind) { break; } k = k - 1i64; }
+                    if (k > 0i64) { drop list_truncate(@w.open, k); }
+                }
+                else {
+                    drop open_mark(@w, kind);
+                    if (kind == K_FONT) { int64:color = raw font_color(b[n...stop]); if (color != 0i64) { w.open[w.open.count - 1i64].color = color; } }
+                }
+                i = stop + 1i64;
+                continue;
+            }
+        }
+        drop list_push(@run, x);
+        i = i + 1i64;
+    }
+    drop put_span(s, @w, c, @run);
+    c.text.bytes = s.text.count - c.text.from;
+    pass NIL;
+};
+func:place_by_key = NIL(Cue->:c, int64:k) never fails {
+    int64:column = (k - 1i64) % 3i64;
+    int64:row = (k - 1i64) / 3i64;
+    c.align = is (column == 0i64) : CueAlign.Left : (is (column == 1i64) : CueAlign.Center : CueAlign.Right);
+    if (column != 1i64) { c.position = is (column == 0i64) : 0i64 : 100i64 * PERCENT; }
+    if (row == 2i64) { c.line = 0i64; c.in_percent = false; c.line_align = PlaceAlign.Before; }
+    if (row == 1i64) { c.line = 50i64 * PERCENT; c.in_percent = true; c.line_align = PlaceAlign.Center; }
+    pass NIL;
+};
+func:read_srt = NIL(Subtitles->:s, fixed uint8[]:b) never fails {
+    Cue:c = NEW_CUE;
+    bool:there = false;
+    int64:from = 0i64;                          // what belongs to the text so far
+    int64:stop = 0i64;
+    int64:line_from = 0i64;                     // the line before this one, which may be the number of the next text
+    int64:line_stop = 0i64;
+    int64:at = 0i64;
+    while (at <= b.len) decreases (b.len + 1i64 - at) {
+        int64:n = raw line_end(b, raw least(at, b.len));
+        bool:over = (at >= b.len);
+        Cue:next = NEW_CUE;
+        bool:timing = false;
+        if ((!over) && ((raw arrow_in(b, at, n)) >= 0i64)) { timing = raw read_srt_timing(@next, b[at...n]); }
+        if (timing || over) {
+            if (there) {
+                // The number of the one that follows isn't a part of this text
+                if (timing && (line_from >= from)) { if (raw is_number_line(b[line_from...line_stop])) { stop = line_from; } }
+                stop = raw most(stop, from);
+                while (stop > from) decreases (stop - from) { if (b[stop - 1i64] != 10u8) { break; } stop = stop - 1i64; }
+                int64:first = from;
+                while (first < stop) decreases (stop - first) { if (b[first] != 10u8) { break; } first = first + 1i64; }
+                // Empty lines within a text are left out
+                List<uint8>:said = raw list_init::<uint8>(stop - first + 1i64);
+                while (first < stop) decreases (stop - first) { if (!((b[first] == 10u8) && (raw has_at(b, first + 1i64, 10u8)))) { drop list_push(@said, b[first]); } first = first + 1i64; }
+                c.said = raw put_bytes_of(@s.text, said[0i64...said.count]);
+                c.number = s.cues.count;
+                drop read_srt_said(s, @c, said[0i64...said.count]);
+                if (c.end_us > 0i64) { drop list_push(@s.cues, c); }
+            }
+            if (over) { break; }
+            c = next;
+            there = true;
+            from = raw least(n + 1i64, b.len);
+            stop = from;
+        }
+        else { stop = n; }
+        line_from = at;
+        line_stop = n;
+        at = n + 1i64;
+    }
+    pass NIL;
+};
+
+// The direction of a text: that of its first letter that has one, where what stands isolated from the rest doesn't count (rules P2 and P3 of Unicode's bidirectional algorithm)
+func:goes_left = bool(fixed uint8[]:b) never fails {
+    int64:i = 0i64;
+    int64:inside = 0i64;
+    while (i < b.len) decreases (b.len - i) {
+        Utf8Step:s = raw utf8_decode_next(b, i);
+        BidiClass:c = raw lookup_bidi_class(s.cp);
+        if ((c == BidiClass.LRI) || (c == BidiClass.RLI) || (c == BidiClass.FSI)) { inside = inside + 1i64; }
+        else if (c == BidiClass.PDI) { inside = raw most(inside - 1i64, 0i64); }
+        else if (inside == 0i64) { if (c == BidiClass.L) { pass false; } if ((c == BidiClass.R) || (c == BidiClass.AL)) { pass true; } }
+        i = i + (raw most(s.len => int64, 1i64));
+    }
+    pass false;
+};
+// Everything in such a file, by time. Which of the two kinds it is can be seen at its beginning.
+pub func:subtitles_from = Subtitles(fixed uint8[]:file) never fails {
+    Subtitles:s = Subtitles{ status: VideoStatus.NotThis, text: raw list_init::<uint8>(raw least(3i64 * file.len, 4194304i64) + 16i64), cues: raw list_init::<Cue>(64i64), spans: raw list_init::<CueSpan>(64i64), regions: raw list_init::<CueRegion>(4i64) };
+    if (file.len > LARGEST_SUBTITLES) { s.status = VideoStatus.TooLarge; pass move(s); }
+    List<uint8>:b = raw clean(file);
+    Notes:notes = Notes{ bytes: raw list_init::<uint8>(64i64) };
+    int64:n = b.count;
+    bool:vtt = raw begins(b[0i64...n], "WEBVTT");
+    if (vtt && (n > 6i64)) { vtt = (b[6i64] == 32u8) || (b[6i64] == 9u8) || (b[6i64] == 10u8); }
+    if (vtt) { drop read_vtt(@s, @notes, b[0i64...n]); } else { drop read_srt(@s, b[0i64...n]); }
+    // The marks' own words go behind all texts
+    int64:more = s.text.count;
+    discard(raw put_bytes_of(@s.text, notes.bytes[0i64...notes.bytes.count]));
+    int64:i = 0i64;
+    while (i < s.spans.count) decreases (s.spans.count - i) {
+        s.spans[i].classes.from = s.spans[i].classes.from + more;
+        s.spans[i].voice.from = s.spans[i].voice.from + more;
+        s.spans[i].language.from = s.spans[i].language.from + more;
+        i = i + 1i64;
+    }
+    drop sort_cues(@s.cues);
+    int64:latest = NO_TIME;
+    i = 0i64;
+    while (i < s.cues.count) decreases (s.cues.count - i) {
+        latest = raw most(latest, s.cues[i].end_us);
+        s.cues[i].latest_end = latest;
+        TextPart:t = s.cues[i].text;
+        s.cues[i].right_to_left = raw goes_left(s.text[t.from...(t.from + t.bytes)]);
+        i = i + 1i64;
+    }
+    if (vtt || (s.cues.count > 0i64)) { s.status = VideoStatus.Ok; }
+    pass move(s);
+};
+// By time; those of the same time stay as they are in the file
+func:sort_cues = NIL(List<Cue>->:l) never fails {
+    int64:n = (<-l).count;
+    int64:i = 1i64;
+    bool:sorted = true;
+    while (i < n) decreases (n - i) { if ((<-l)[i].start_us < (<-l)[i - 1i64].start_us) { sorted = false; break; } i = i + 1i64; }
+    if (sorted) { pass NIL; }
+    List<Cue>:other = raw list_init::<Cue>(n);
+    i = 0i64;
+    while (i < n) decreases (n - i) { drop list_push(@other, (<-l)[i]); i = i + 1i64; }
+    int64:width = 1i64;
+    while (width < n) decreases (n - width) {
+        drop merge_runs(l, @other, width);
+        i = 0i64;
+        while (i < n) decreases (n - i) { (<-l)[i] = other[i]; i = i + 1i64; }
+        width = 2i64 * width;
+    }
+    pass NIL;
+};
+func:merge_runs = NIL(List<Cue>->:from, List<Cue>->:to, int64:width) never fails {
+    int64:n = (<-from).count;
+    int64:start = 0i64;
+    while (start < n) decreases (n - start) {
+        int64:middle = raw least(start + width, n);
+        int64:stop = raw least(middle + width, n);
+        int64:a = start;
+        int64:b = middle;
+        int64:k = start;
+        while (k < stop) decreases (stop - k) {
+            bool:first = is (a >= middle) : false : (is (b >= stop) : true : (<-from)[a].start_us <= (<-from)[b].start_us);
+            if (first) { (<-to)[k] = (<-from)[a]; a = a + 1i64; } else { (<-to)[k] = (<-from)[b]; b = b + 1i64; }
+            k = k + 1i64;
+        }
+        start = stop;
+    }
+    pass NIL;
+};
+
+// --- While a film plays
+// Which texts are seen at a time: their places in the list, in order. Each is seen from its beginning on, and no more at its end
+pub func:cues_at = NIL(Subtitles->:s, int64:t, List<int64>->:out) never fails {
+    drop list_clear(out);
+    int64:stop = raw first_after(s, t);
+    int64:from = stop;
+    while (from > 0i64) decreases from { if (s.cues[from - 1i64].latest_end <= t) { break; } from = from - 1i64; }
+    while (from < stop) decreases (stop - from) { if (s.cues[from].end_us > t) { drop list_push(out, from); } from = from + 1i64; }
+    pass NIL;
+};
+func:first_after = int64(Subtitles->:s, int64:t) never fails {
+    int64:low = 0i64;
+    int64:high = s.cues.count;
+    while (low < high) decreases (high - low) { int64:middle = (low + high) >> 1i64; if (s.cues[middle].start_us <= t) { low = middle + 1i64; } else { high = middle; } }
+    pass low;
+};
+// When something of that changes next after t, or NO_TIME when it never does
+pub func:next_cue_change = int64(Subtitles->:s, int64:t) never fails {
+    int64:i = raw first_after(s, t);
+    int64:best = NO_TIME;
+    if (i < s.cues.count) { best = s.cues[i].start_us; }
+    while (i > 0i64) decreases i {
+        i = i - 1i64;
+        if (s.cues[i].latest_end <= t) { break; }
+        if ((s.cues[i].end_us > t) && ((best == NO_TIME) || (s.cues[i].end_us < best))) { best = s.cues[i].end_us; }
+    }
+    pass best;
+};

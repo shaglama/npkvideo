@@ -1,0 +1,270 @@
+mod:vp9;
+
+// VP9 up to the compressed header: everything of VP9's "uncompressed header", and what stays from one picture to the next. Profiles 0 and 2, of which only what has 10 bits.
+// A packet is one picture, or several with a list of their lengths at the end: pictures that are only decoded, and one that is shown.
+use "../contracts/video_types.npk".*;
+use "./header_bits.npk".*;
+
+#[derive(Copy)]
+pub struct:Vp9Kept = { bool:there; int64:slot; int64:width; int64:height; int64:depth; };
+#[derive(Copy)]
+pub struct:Vp9Picture = {
+    int64:slot; int64:profile; int64:type; bool:shown; bool:resilient; bool:intra_only; bool:intra; int64:reset; int64:refresh;      // `type`: 0 is a key picture, 1 another
+    int64:width; int64:height; int64:render_width; int64:render_height; int64:depth; int64:space; ColorInfo:color;
+    int64[3]:ref; int64:bias; bool:fine_mv; int64:filter;       // `bias` has a bit for each, from bit 1 on. Filters: 0 usual, 1 smooth, 2 sharp, 3 of two pixels, 4 each block by itself
+    bool:refresh_context; bool:parallel; int64:context; bool:last_mvs;
+    int64:level; int64:sharpness; bool:lf_deltas; bool:lf_update; int64:ref_updates; int64:mode_updates; int64[4]:ref_delta; int64[2]:mode_delta;
+    int64:q; int64:q_y_dc; int64:q_uv_dc; int64:q_uv_ac; bool:lossless;
+    bool:segments; bool:segment_map; bool:segment_temporal; bool:segment_data; bool:segment_absolute; int64[7]:tree; int64[3]:pred; int64[8]:feature; int64[32]:value;
+    int64:columns_log2; int64:rows_log2; int64:header_bytes; int64:compressed_bytes;
+};
+func:no_vp9_picture = Vp9Picture() pure never fails {
+    pass Vp9Picture{ slot: 0i64, profile: 0i64, type: 0i64, shown: false, resilient: false, intra_only: false, intra: true, reset: 0i64, refresh: 0i64, width: 0i64, height: 0i64, render_width: 0i64, render_height: 0i64, depth: 8i64, space: 0i64, color: NO_COLOR_INFO,
+        ref: [0i64, 0i64, 0i64], bias: 0i64, fine_mv: false, filter: 0i64, refresh_context: false, parallel: true, context: 0i64, last_mvs: false, level: 0i64, sharpness: 0i64, lf_deltas: false, lf_update: false, ref_updates: 0i64, mode_updates: 0i64,
+        ref_delta: [1i64, 0i64, -1i64, -1i64], mode_delta: [0i64, 0i64], q: 0i64, q_y_dc: 0i64, q_uv_dc: 0i64, q_uv_ac: 0i64, lossless: false, segments: false, segment_map: false, segment_temporal: false, segment_data: false, segment_absolute: false,
+        tree: [255i64, 255i64, 255i64, 255i64, 255i64, 255i64, 255i64], pred: [255i64, 255i64, 255i64], feature: [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64],
+        value: [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64],
+        columns_log2: 0i64, rows_log2: 0i64, header_bytes: 0i64, compressed_bytes: 0i64 };
+};
+pub struct:Vp9 = {
+    HeaderBits:bits;
+    Vp9Kept[8]:kept;                            // the eight that others may be built on
+    int64[8]:before;                            // in which slots these were when the decoding of `now` begins, or -1: now.ref counts in this list
+    Vp9Picture:now;
+    int64:shows;                                // what this part of the packet was: 0 nothing, 1 a picture to decode, 2 one of the eight is shown: that in slot now.slot
+    bool:incomplete;                            // what it is built on isn't there
+    int64:next;                                 // where the rest of the packet begins
+    int64:at; int64:size;                       // where the picture is in the packet
+    bool:began; bool:last_shown; bool:last_intra_only; int64:last_width; int64:last_height;
+};
+pub func:vp9_open = Vp9() never fails {
+    Vp9:h = Vp9{ bits: raw header_bits(), kept: [], before: [], now: raw no_vp9_picture(), shows: 0i64, incomplete: false, next: 0i64, at: 0i64, size: 0i64, began: false, last_shown: false, last_intra_only: false, last_width: 0i64, last_height: 0i64 };
+    drop vp9_again(@h);
+    pass move(h);
+};
+// After a jump to another place: nothing of before counts
+pub func:vp9_again = NIL(Vp9->:h) never fails {
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { h.kept[i] = Vp9Kept{ there: false, slot: 0i64, width: 0i64, height: 0i64, depth: 0i64 }; i = i + 1i64; }
+    h.began = false;
+    pass NIL;
+};
+// The list of lengths at the end of a packet: how many pictures there are, and how many bytes each length has. 0 when there is none
+func:list_of_lengths = int64(fixed uint8[]:b) never fails {
+    if (b.len < 1i64) { pass 0i64; }
+    int64:mark = b[b.len - 1i64] => int64;
+    if ((mark >> 5i64) != 6i64) { pass 0i64; }
+    int64:size = 2i64 + ((((mark >> 3i64) & 3i64) + 1i64) * ((mark & 7i64) + 1i64));
+    if (b.len < size) { pass 0i64; }
+    pass is ((b[b.len - size] => int64) == mark) : mark : 0i64;
+};
+// The next picture of a packet, from `from` on: what it is is in `now`. A decoder takes the bytes from h.at on, h.size of them, as they are. It is called again with h.next as long as that is less than the packet's length.
+pub func:vp9_picture = VideoStatus(Vp9->:h, fixed uint8[]:b, int64:from) never fails {
+    h.shows = 0i64;
+    h.incomplete = false;
+    h.next = b.len;
+    int64:mark = raw list_of_lengths(b);
+    int64:stop = b.len;
+    int64:size = b.len - from;
+    if (mark != 0i64) {
+        int64:wide = ((mark >> 3i64) & 3i64) + 1i64;
+        int64:count = (mark & 7i64) + 1i64;
+        stop = b.len - 2i64 - (wide * count);
+        // Which of them begins here
+        int64:at = 0i64;
+        int64:k = 0i64;
+        size = 0i64;
+        while (k < count) decreases (count - k) {
+            int64:n = 0i64;
+            int64:i = 0i64;
+            while (i < wide) decreases (wide - i) { n = n | ((b[stop + 1i64 + (wide * k) + i] => int64) << (8i64 * i)); i = i + 1i64; }
+            if ((at >= from) && (n > 0i64)) { size = n; break; }
+            at = at + n;
+            k = k + 1i64;
+        }
+        if (at > stop) { pass VideoStatus.Damaged; }
+        h.at = at;
+    }
+    else { h.at = from; }
+    if (size <= 0i64) { pass VideoStatus.Ok; }
+    if (size > stop - h.at) { pass VideoStatus.Damaged; }
+    h.size = size;
+    h.next = is ((mark != 0i64) && (h.at + size < stop)) : h.at + size : b.len;
+    drop bits_of(@h.bits, b[(h.at)...(h.at + size)]);
+    pass raw read_vp9(h);
+};
+func:read_vp9 = VideoStatus(Vp9->:h) never fails {
+    HeaderBits->:r = @h.bits;
+    Vp9Picture:p = raw no_vp9_picture();
+    Vp9Picture:before = h.now;
+    if ((raw u(r, 2i64)) != 2i64) { pass VideoStatus.Damaged; }
+    int64:low = raw u(r, 1i64);
+    p.profile = (2i64 * (raw u(r, 1i64))) + low;
+    if (p.profile == 3i64) { discard(raw flag(r)); }
+    if (raw flag(r)) {
+        int64:k = raw u(r, 3i64);
+        if (r.bad) { pass VideoStatus.Damaged; }
+        h.incomplete = !h.kept[k].there;
+        h.shows = 2i64;
+        // What the next picture takes over isn't this, but what was decoded last
+        h.now.slot = h.kept[k].slot;
+        h.now.shown = true;
+        h.now.refresh = 0i64;
+        pass VideoStatus.Ok;
+    }
+    p.type = raw u(r, 1i64);
+    p.shown = raw flag(r);
+    p.resilient = raw flag(r);
+    if (p.type == 0i64) {
+        if (!(raw in_step(r))) { pass VideoStatus.Damaged; }
+        drop read_color(r, @p);
+        p.refresh = 255i64;
+        drop read_vp9_size(r, @p);
+        drop read_vp9_render(r, @p);
+    }
+    else {
+        if (!p.shown) { p.intra_only = raw flag(r); }
+        p.intra = p.intra_only;
+        if (!p.resilient) { p.reset = raw u(r, 2i64); }
+        if (p.intra_only) {
+            if (!(raw in_step(r))) { pass VideoStatus.Damaged; }
+            if (p.profile > 0i64) { drop read_color(r, @p); } else { p.space = 1i64; }
+            p.refresh = raw u(r, 8i64);
+            drop read_vp9_size(r, @p);
+            drop read_vp9_render(r, @p);
+        }
+        else {
+            p.refresh = raw u(r, 8i64);
+            p.depth = before.depth;
+            p.space = before.space;
+            p.color = before.color;
+            int64:i = 0i64;
+            while (i < 3i64) decreases (3i64 - i) {
+                p.ref[i] = raw u(r, 3i64);
+                p.bias = p.bias | ((raw u(r, 1i64)) << (i + 1i64));
+                if ((!h.kept[p.ref[i]].there) || (h.kept[p.ref[i]].depth != p.depth)) { h.incomplete = true; }
+                i = i + 1i64;
+            }
+            bool:found = false;
+            i = 0i64;
+            while ((i < 3i64) && (!found)) decreases (3i64 - i) { found = raw flag(r); if (found) { p.width = h.kept[p.ref[i]].width; p.height = h.kept[p.ref[i]].height; } i = i + 1i64; }
+            if (!found) { drop read_vp9_size(r, @p); }
+            drop read_vp9_render(r, @p);
+            p.fine_mv = raw flag(r);
+            if (raw flag(r)) { p.filter = 4i64; } else { int64:f = raw u(r, 2i64); p.filter = is (f < 2i64) : 1i64 - f : f; }
+        }
+    }
+    if (r.bad) { pass VideoStatus.Damaged; }
+    if ((p.profile == 1i64) || (p.profile == 3i64) || (p.depth == 12i64) || (p.space == 7i64)) { pass VideoStatus.Unsupported; }
+    if ((p.width > LARGEST_SIDE) || (p.height > LARGEST_SIDE)) { pass VideoStatus.TooLarge; }
+    if (!p.resilient) { p.refresh_context = raw flag(r); p.parallel = raw flag(r); }
+    p.context = raw u(r, 2i64);
+    if (p.intra || p.resilient) { p.context = 0i64; }
+    else { p.ref_delta = before.ref_delta; p.mode_delta = before.mode_delta; p.feature = before.feature; p.value = before.value; p.segment_absolute = before.segment_absolute; }
+    p.last_mvs = h.began && (!p.resilient) && h.last_shown && (!h.last_intra_only) && (p.width == h.last_width) && (p.height == h.last_height);
+    drop read_vp9_filter(r, @p);
+    p.q = raw u(r, 8i64);
+    p.q_y_dc = raw vp9_delta(r);
+    p.q_uv_dc = raw vp9_delta(r);
+    p.q_uv_ac = raw vp9_delta(r);
+    p.lossless = ((p.q | p.q_y_dc | p.q_uv_dc | p.q_uv_ac) == 0i64);
+    drop read_vp9_segments(r, @p);
+    // Tiles are as wide as 4 to 64 blocks of 64 pixels
+    int64:blocks = (p.width + 63i64) >> 6i64;
+    int64:least_log2 = 0i64;
+    while ((least_log2 < 6i64) && ((64i64 << least_log2) < blocks)) decreases (6i64 - least_log2) { least_log2 = least_log2 + 1i64; }
+    int64:most_log2 = 1i64;
+    while ((most_log2 < 7i64) && ((blocks >> most_log2) >= 4i64)) decreases (7i64 - most_log2) { most_log2 = most_log2 + 1i64; }
+    p.columns_log2 = raw ones(r, least_log2, raw most(most_log2 - 1i64, least_log2));
+    p.rows_log2 = raw ones(r, 0i64, 2i64);
+    p.compressed_bytes = raw u(r, 16i64);
+    p.header_bytes = (r.at + 7i64) >> 3i64;
+    if (r.bad || (p.compressed_bytes == 0i64) || (p.header_bytes + p.compressed_bytes >= h.size)) { pass VideoStatus.Damaged; }
+    // Its slot: one that none of the eight is in
+    int64:taken = 0i64;
+    int64:i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { h.before[i] = is (h.kept[i].there) : h.kept[i].slot : -1i64; if (h.kept[i].there) { taken = taken | (1i64 << h.kept[i].slot); } i = i + 1i64; }
+    i = 0i64;
+    while ((i < 8i64) && (((taken >> i) & 1i64) != 0i64)) decreases (8i64 - i) { i = i + 1i64; }
+    p.slot = i;
+    i = 0i64;
+    while (i < 8i64) decreases (8i64 - i) { if (((p.refresh >> i) & 1i64) != 0i64) { h.kept[i] = Vp9Kept{ there: !h.incomplete, slot: p.slot, width: p.width, height: p.height, depth: p.depth }; } i = i + 1i64; }
+    h.now = p;
+    h.shows = 1i64;
+    h.began = true;
+    h.last_shown = p.shown;
+    h.last_intra_only = p.intra_only;
+    h.last_width = p.width;
+    h.last_height = p.height;
+    pass VideoStatus.Ok;
+};
+func:in_step = bool(HeaderBits->:r) never fails { int64:a = raw u(r, 8i64); int64:b = raw u(r, 8i64); int64:c = raw u(r, 8i64); pass (a == 73i64) && (b == 131i64) && (c == 66i64); };
+func:read_color = NIL(HeaderBits->:r, Vp9Picture->:p) never fails {
+    if (p.profile >= 2i64) { p.depth = is (raw flag(r)) : 12i64 : 10i64; }
+    p.space = raw u(r, 3i64);
+    if (p.space != 7i64) {
+        p.color.full_range = raw flag(r);
+        if ((p.profile & 1i64) == 1i64) { discard(raw flag(r)); discard(raw flag(r)); discard(raw flag(r)); }
+    }
+    else { p.color.full_range = true; if ((p.profile & 1i64) == 1i64) { discard(raw flag(r)); } }
+    // The numbers that the other codecs have for the same
+    pick (p.space) {
+        (1i64) { p.color.matrix = 6i64; p.color.primaries = 6i64; p.color.transfer = 6i64; },
+        (2i64) { p.color.matrix = 1i64; p.color.primaries = 1i64; p.color.transfer = 1i64; },
+        (3i64) { p.color.matrix = 6i64; p.color.primaries = 6i64; p.color.transfer = 6i64; },
+        (4i64) { p.color.matrix = 7i64; p.color.primaries = 7i64; p.color.transfer = 7i64; },
+        (5i64) { p.color.matrix = 9i64; p.color.primaries = 9i64; },
+        (*) { }
+    }
+    pass NIL;
+};
+func:read_vp9_size = NIL(HeaderBits->:r, Vp9Picture->:p) never fails { p.width = 1i64 + (raw u(r, 16i64)); p.height = 1i64 + (raw u(r, 16i64)); pass NIL; };
+func:read_vp9_render = NIL(HeaderBits->:r, Vp9Picture->:p) never fails {
+    p.render_width = p.width;
+    p.render_height = p.height;
+    if (raw flag(r)) { p.render_width = 1i64 + (raw u(r, 16i64)); p.render_height = 1i64 + (raw u(r, 16i64)); }
+    pass NIL;
+};
+func:vp9_delta = int64(HeaderBits->:r) never fails { pass is (raw flag(r)) : raw sign_last(r, 4i64) : 0i64; };
+func:read_vp9_filter = NIL(HeaderBits->:r, Vp9Picture->:p) never fails {
+    p.level = raw u(r, 6i64);
+    p.sharpness = raw u(r, 3i64);
+    p.lf_deltas = raw flag(r);
+    if (!p.lf_deltas) { pass NIL; }
+    p.lf_update = raw flag(r);
+    if (!p.lf_update) { pass NIL; }
+    int64:i = 0i64;
+    while (i < 4i64) decreases (4i64 - i) { if (raw flag(r)) { p.ref_updates = p.ref_updates | (1i64 << i); p.ref_delta[i] = raw sign_last(r, 6i64); } i = i + 1i64; }
+    i = 0i64;
+    while (i < 2i64) decreases (2i64 - i) { if (raw flag(r)) { p.mode_updates = p.mode_updates | (1i64 << i); p.mode_delta[i] = raw sign_last(r, 6i64); } i = i + 1i64; }
+    pass NIL;
+};
+func:read_vp9_segments = NIL(HeaderBits->:r, Vp9Picture->:p) never fails {
+    p.segments = raw flag(r);
+    if (!p.segments) { pass NIL; }
+    p.segment_map = raw flag(r);
+    int64:i = 0i64;
+    if (p.segment_map) {
+        while (i < 7i64) decreases (7i64 - i) { if (raw flag(r)) { p.tree[i] = raw u(r, 8i64); } i = i + 1i64; }
+        p.segment_temporal = raw flag(r);
+        i = 0i64;
+        while (i < 3i64) decreases (3i64 - i) { if (p.segment_temporal) { if (raw flag(r)) { p.pred[i] = raw u(r, 8i64); } } i = i + 1i64; }
+    }
+    p.segment_data = raw flag(r);
+    if (!p.segment_data) { pass NIL; }
+    p.segment_absolute = raw flag(r);
+    i = 0i64;
+    while (i < 32i64) decreases (32i64 - i) {
+        int64:j = i & 3i64;
+        int64:k = i >> 2i64;
+        if (j == 0i64) { p.feature[k] = 0i64; }
+        p.value[i] = 0i64;
+        if (raw flag(r)) {
+            p.feature[k] = p.feature[k] | (1i64 << j);
+            if (j < 3i64) { p.value[i] = raw u(r, is (j == 0i64) : 8i64 : (is (j == 1i64) : 6i64 : 2i64)); }
+            if (j < 2i64) { if (raw flag(r)) { p.value[i] = -(p.value[i]); } }
+        }
+        i = i + 1i64;
+    }
+    pass NIL;
+};

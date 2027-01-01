@@ -1,0 +1,176 @@
+mod:hard_frames;
+
+// Films whose pictures graphics hardware decodes: what the next picture is, which ones it is built on, and whether it is shown. Every picture gets a number, 1, 2, 3..., and sits in one of the slots that the codec has for pictures that
+// others are built on. What a decoder has to know is in the header reader of its codec.
+use "../contracts/video_types.npk".*;
+use "../bitstream/h264.npk".*;
+use "../bitstream/hevc.npk".*;
+use "../bitstream/av1.npk".*;
+use "../bitstream/vp9.npk".*;
+use "../pixels/scale.npk".{Part};
+
+pub struct:HardFrames = {
+    VideoCodec:codec;
+    List<H264>:h264; List<Hevc>:hevc; List<Av1>:av1; List<Vp9>:vp9;         // the reader of this codec; the other lists are empty
+    List<uint8>:out;                            // the bytes for the decoder
+    List<int64>:refs;
+    int64[17]:number_in;                        // which picture is in each slot, or 0
+    int64:number;                               // of the last one
+    int64:depth;                                // how many may wait until the earliest of them is shown
+    bool:begins; int64:begin_us;                // since the last jump no picture has come; and when the first one is shown
+};
+pub func:hard_open = HardFrames(VideoCodec:codec, fixed uint8[]:about) never fails {
+    HardFrames:h = HardFrames{ codec: codec, h264: raw list_init::<H264>(1i64), hevc: raw list_init::<Hevc>(1i64), av1: raw list_init::<Av1>(1i64), vp9: raw list_init::<Vp9>(1i64), out: raw list_init::<uint8>(16i64), refs: raw list_init::<int64>(1i64), number_in: [], number: 0i64, depth: 0i64,
+        begins: true, begin_us: 0i64 };
+    pick (codec) {
+        (VideoCodec.H264) { drop list_push(@h.h264, raw h264_open(about)); },
+        (VideoCodec.Hevc) { drop list_push(@h.hevc, raw hevc_open(about)); },
+        (VideoCodec.Av1) { drop list_push(@h.av1, raw av1_open(about)); },
+        (VideoCodec.Vp9) { drop list_push(@h.vp9, raw vp9_open()); },
+        (*) { }
+    }
+    pass move(h);
+};
+// After a jump to another place, or when the pictures are gone that were decoded: nothing of before counts
+pub func:hard_again = NIL(HardFrames->:h) never fails {
+    pick (h.codec) { (VideoCodec.H264) { drop h264_again(@h.h264[0i64]); }, (VideoCodec.Hevc) { drop hevc_again(@h.hevc[0i64]); }, (VideoCodec.Av1) { drop av1_again(@h.av1[0i64]); }, (VideoCodec.Vp9) { drop vp9_again(@h.vp9[0i64]); }, (*) { } }
+    int64:i = 0i64;
+    while (i < 17i64) decreases (17i64 - i) { h.number_in[i] = 0i64; i = i + 1i64; }
+    h.begins = true;
+    pass NIL;
+};
+#[derive(Copy)]
+pub struct:HardStep = {
+    VideoStatus:status;
+    bool:decode;                                // `number` is a new picture, to be decoded from `out`
+    bool:show;                                  // `number` is shown at the time of the packet
+    int64:number; int64:slot;
+    int64:next;                                 // where the rest of the packet begins
+};
+// What is in a packet from `from` on. To be called again with `next` as long as that is less than the packet's length.
+pub func:hard_next = HardStep(HardFrames->:h, fixed uint8[]:b, int64:from, int64:pts_us) never fails {
+    HardStep:r = HardStep{ status: VideoStatus.Ok, decode: false, show: false, number: 0i64, slot: 0i64, next: b.len };
+    bool:there = false;
+    bool:incomplete = false;
+    pick (h.codec) {
+        (VideoCodec.H264) {
+            r.status = raw h264_picture(@h.h264[0i64], b, @h.out);
+            if (r.status != VideoStatus.Ok) { pass r; }
+            there = (h.h264[0i64].slices.count > 0i64);
+            incomplete = h.h264[0i64].now.incomplete;
+            r.slot = h.h264[0i64].now.slot;
+            r.show = true;
+            if (there) { H264Sps->:q = @h.h264[0i64].sps[h.h264[0i64].now.sps]; h.depth = raw h264_reorder(q); }
+        },
+        (VideoCodec.Hevc) {
+            r.status = raw hevc_picture(@h.hevc[0i64], b, @h.out);
+            if (r.status != VideoStatus.Ok) { pass r; }
+            there = (h.hevc[0i64].slices.count > 0i64);
+            incomplete = h.hevc[0i64].now.incomplete;
+            r.slot = h.hevc[0i64].now.slot;
+            r.show = !h.hevc[0i64].now.unshown;
+            if (there) { HevcSps->:q = @h.hevc[0i64].sps[h.hevc[0i64].now.sps]; h.depth = raw hevc_reorder(q); }
+        },
+        (VideoCodec.Av1) {
+            r.status = raw av1_picture(@h.av1[0i64], b, from, @h.out);
+            if (r.status != VideoStatus.Ok) { pass r; }
+            r.next = h.av1[0i64].next;
+            r.slot = h.av1[0i64].now.slot;
+            incomplete = h.av1[0i64].incomplete;
+            there = (h.av1[0i64].shows == 1i64);
+            r.show = there && h.av1[0i64].now.shown;
+            if (h.av1[0i64].shows == 2i64) { r.number = h.number_in[raw between(r.slot, 0i64, 16i64)]; r.show = ((r.number > 0i64) && (!incomplete)); pass r; }
+        },
+        (VideoCodec.Vp9) {
+            r.status = raw vp9_picture(@h.vp9[0i64], b, from);
+            if (r.status != VideoStatus.Ok) { pass r; }
+            r.next = h.vp9[0i64].next;
+            r.slot = h.vp9[0i64].now.slot;
+            incomplete = h.vp9[0i64].incomplete;
+            there = (h.vp9[0i64].shows == 1i64);
+            r.show = there && h.vp9[0i64].now.shown;
+            if (h.vp9[0i64].shows == 2i64) { r.number = h.number_in[raw between(r.slot, 0i64, 16i64)]; r.show = ((r.number > 0i64) && (!incomplete)); pass r; }
+            if (there) { drop list_clear(@h.out); int64:i = h.vp9[0i64].at; int64:stop = h.vp9[0i64].at + h.vp9[0i64].size; while (i < stop) decreases (stop - i) { drop list_push(@h.out, b[i]); i = i + 1i64; } }
+        },
+        (*) { r.status = VideoStatus.NoDecoder; pass r; }
+    }
+    if (!there) { r.show = false; pass r; }
+    r.slot = raw between(r.slot, 0i64, 16i64);
+    // In front of a place that was jumped to there may be pictures that are built on others from before it
+    if ((!incomplete) && (!h.begins) && (pts_us < h.begin_us)) {
+        drop hard_references(h, @h.refs);
+        if (h.codec == VideoCodec.H264) { incomplete = h.h264[0i64].open; }
+        int64:i = 0i64;
+        while (i < h.refs.count) decreases (h.refs.count - i) { if (h.refs[i] == 0i64) { incomplete = true; } i = i + 1i64; }
+    }
+    if (!incomplete) {
+        if (h.begins) { h.begins = false; h.begin_us = pts_us; }
+        h.number = h.number + 1i64;
+        h.number_in[r.slot] = h.number;
+        r.number = h.number;
+        r.decode = true;
+        pass r;
+    }
+    // It can't be decoded, and neither can what is built on it. But nothing needs those that are shown in front of a place that was jumped to, and only come behind it in the file
+    h.number_in[r.slot] = 0i64;
+    if (h.begins || (pts_us >= h.begin_us)) {
+        if (h.codec == VideoCodec.H264) { FrameRef:f = h.h264[0i64].frames[r.slot]; if (f.used) { f.missing = true; h.h264[0i64].frames[r.slot] = f; } }
+        if (h.codec == VideoCodec.Hevc) { h.hevc[0i64].frames[r.slot] = NO_HEVC_REF; }
+    }
+    r.show = false;
+    pass r;
+};
+
+// What a decoded picture is like, and what of it is to be seen
+#[derive(Copy)]
+pub struct:HardShape = { int64:width; int64:height; Part:part; int64:aspect_x; int64:aspect_y; int64:depth; ColorInfo:color; };
+// What the file says comes before what the pictures say. Both codecs of the MPEG count what is cut off in steps of two pixels
+pub func:hard_shape = HardShape(HardFrames->:h, MediaTrack->:t) never fails {
+    HardShape:x = HardShape{ width: t.width, height: t.height, part: Part{ left: 0i64, top: 0i64, width: 0i64, height: 0i64 }, aspect_x: t.aspect_x, aspect_y: t.aspect_y, depth: 8i64, color: t.color };
+    ColorInfo:own = NO_COLOR_INFO;
+    int64:aspect_x = 1i64;
+    int64:aspect_y = 1i64;
+    int64:right = 0i64;
+    int64:bottom = 0i64;
+    pick (h.codec) {
+        (VideoCodec.H264) {
+            if ((h.h264[0i64].active >= 0i64) && (h.h264[0i64].active < h.h264[0i64].sps.count)) {
+                H264Sps->:q = @h.h264[0i64].sps[h.h264[0i64].active];
+                x.width = 16i64 * q.mbs_wide; x.height = 16i64 * q.mbs_high; x.depth = q.depth_luma; x.part.left = 2i64 * q.crop_left; x.part.top = 2i64 * q.crop_top; right = 2i64 * q.crop_right; bottom = 2i64 * q.crop_bottom; own = q.color; aspect_x = q.aspect_x; aspect_y = q.aspect_y;
+            }
+        },
+        (VideoCodec.Hevc) {
+            if (h.hevc[0i64].now.sps < h.hevc[0i64].sps.count) {
+                HevcSps->:q = @h.hevc[0i64].sps[h.hevc[0i64].now.sps];
+                x.width = q.width; x.height = q.height; x.depth = q.depth_luma; x.part.left = 2i64 * q.crop_left; x.part.top = 2i64 * q.crop_top; right = 2i64 * q.crop_right; bottom = 2i64 * q.crop_bottom; own = q.color; aspect_x = q.aspect_x; aspect_y = q.aspect_y;
+            }
+        },
+        (VideoCodec.Av1) { x.width = h.av1[0i64].now.upscaled; x.height = h.av1[0i64].now.height; x.depth = h.av1[0i64].sequence.depth; own = h.av1[0i64].sequence.color; },
+        (VideoCodec.Vp9) { x.width = h.vp9[0i64].now.width; x.height = h.vp9[0i64].now.height; x.depth = h.vp9[0i64].now.depth; own = h.vp9[0i64].now.color; },
+        (*) { }
+    }
+    x.width = raw most(x.width, 1i64);
+    x.height = raw most(x.height, 1i64);
+    x.part.width = x.width - x.part.left - right;
+    x.part.height = x.height - x.part.top - bottom;
+    if ((x.part.width < 1i64) || (x.part.height < 1i64)) { x.part = Part{ left: 0i64, top: 0i64, width: x.width, height: x.height }; }
+    if (x.color.matrix == 2i64) { x.color = own; }
+    if ((x.aspect_x == x.aspect_y) && (aspect_x > 0i64) && (aspect_y > 0i64)) { x.aspect_x = aspect_x; x.aspect_y = aspect_y; }
+    pass x;
+};
+// The numbers of the pictures that the last one may look at, 0 for one that isn't there: as many as its codec says, in the order in which that counts them. For H.264 they are those of all slots, for which its reader says more
+pub func:hard_references = NIL(HardFrames->:h, List<int64>->:out) never fails {
+    drop list_clear(out);
+    int64:i = 0i64;
+    pick (h.codec) {
+        (VideoCodec.H264) { while (i < 17i64) decreases (17i64 - i) { if (h.h264[0i64].refs[i].used && (!h.h264[0i64].now.idr)) { drop list_push(out, is (h.h264[0i64].refs[i].missing) : 0i64 : h.number_in[i]); } i = i + 1i64; } },
+        (VideoCodec.Hevc) {
+            int64[3]:many = [h.hevc[0i64].now.before, h.hevc[0i64].now.after, h.hevc[0i64].now.long];
+            while (i < 24i64) decreases (24i64 - i) { if ((i & 7i64) < many[i >> 3i64]) { int64:k = h.hevc[0i64].lists[i]; drop list_push(out, is (k < 0i64) : 0i64 : h.number_in[raw between(k, 0i64, 16i64)]); } i = i + 1i64; }
+        },
+        (VideoCodec.Av1) { if (!h.av1[0i64].now.intra) { while (i < 7i64) decreases (7i64 - i) { int64:k = h.av1[0i64].before[h.av1[0i64].now.ref[i] & 7i64]; drop list_push(out, is (k < 0i64) : 0i64 : h.number_in[raw between(k, 0i64, 16i64)]); i = i + 1i64; } } },
+        (VideoCodec.Vp9) { if (!h.vp9[0i64].now.intra) { while (i < 3i64) decreases (3i64 - i) { int64:k = h.vp9[0i64].before[h.vp9[0i64].now.ref[i] & 7i64]; drop list_push(out, is (k < 0i64) : 0i64 : h.number_in[raw between(k, 0i64, 16i64)]); i = i + 1i64; } } },
+        (*) { }
+    }
+    pass NIL;
+};

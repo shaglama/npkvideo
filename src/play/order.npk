@@ -1,0 +1,54 @@
+mod:order;
+
+// Pictures come in the order in which they have to be decoded, and are shown in another one. Here they wait until it is certain that no earlier one can come any more: as soon as there are more than the stream ever lets wait.
+use "../contracts/video_types.npk".*;
+
+#[derive(Copy)]
+pub struct:WaitingPicture = { int64:pts_us; int64:duration_us; int64:picture; int64:count; };      // `picture` is the caller's number, and `count` says which came first
+pub fixed int64:MOST_WAITING = 32i64;
+pub struct:PictureOrder = {
+    WaitingPicture[33]:list;                    // a heap: none is earlier than the one at half its place
+    int64:waiting;
+    int64:depth;                                // how many may wait, 0 to 31
+    int64:came;
+};
+fixed WaitingPicture:NOBODY = WaitingPicture{ pts_us: 0i64, duration_us: 0i64, picture: 0i64, count: 0i64 };
+pub func:picture_order = PictureOrder(int64:depth) pure never fails { pass PictureOrder{ list: [], waiting: 0i64, depth: raw between(depth, 0i64, MOST_WAITING - 1i64), came: 0i64 }; };
+func:comes_first = bool(WaitingPicture:a, WaitingPicture:b) pure never fails { pass ((a.pts_us < b.pts_us) || ((a.pts_us == b.pts_us) && (a.count < b.count))); };
+// Takes a picture in; false when there is no room, which can't be as long as those that are due are taken out.
+pub func:order_put = bool(PictureOrder->:o, int64:pts_us, int64:duration_us, int64:picture) never fails {
+    int64:n = raw between(o.waiting, 0i64, MOST_WAITING);
+    if (n == MOST_WAITING) { pass false; }
+    WaitingPicture:w = WaitingPicture{ pts_us: pts_us, duration_us: duration_us, picture: picture, count: o.came };
+    o.came = o.came +% 1i64;
+    int64:at = n + 1i64;
+    o.waiting = at;
+    while (at > 1i64) decreases at {
+        int64:up = at >> 1i64;
+        if (!(raw comes_first(w, o.list[up]))) { break; }
+        o.list[at] = o.list[up];
+        at = up;
+    }
+    o.list[at] = w;
+    pass true;
+};
+// Whether the earliest one is due: when more wait than may, or when `all` are
+pub func:order_due = bool(PictureOrder->:o, bool:all) never fails { pass ((o.waiting > o.depth) || (all && (o.waiting > 0i64))); };
+// Takes the earliest one out. There has to be one.
+pub func:order_take = WaitingPicture(PictureOrder->:o) never fails {
+    int64:n = raw between(o.waiting, 0i64, MOST_WAITING);
+    if (n == 0i64) { pass NOBODY; }
+    WaitingPicture:first = o.list[1i64];
+    WaitingPicture:last = o.list[n];
+    o.waiting = n - 1i64;
+    int64:at = 1i64;
+    while (2i64 * at < n) decreases (MOST_WAITING - at) {
+        int64:down = 2i64 * at;
+        if ((down + 1i64 < n) && (raw comes_first(o.list[down + 1i64], o.list[down]))) { down = down + 1i64; }
+        if (!(raw comes_first(o.list[down], last))) { break; }
+        o.list[at] = o.list[down];
+        at = down;
+    }
+    o.list[at] = last;
+    pass first;
+};
