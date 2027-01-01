@@ -385,6 +385,6 @@ if __name__ == "__main__":
     print(f"{sum(found):,} times somewhere else: from the right packets on")
     found = suite.spread(piped, range(len(FILMS)))
     print(f"from a pipe {sum(f > 0 for f in found)} films are the same, and {found.count(0)} are refused, for what describes them comes last")
-    print(f"{hostile()} files that are wrong in one way are called what they are")
+    print(f"{suite.apart(hostile)} files that are wrong in one way are called what they are")
     found = suite.spread(spoiled, range(suite.count(100)))
     print(f"WP-04 PASS: {sum(f[0] for f in found):,} times damaged files were read to their end, {sum(f[1] for f in found):,} with packets")

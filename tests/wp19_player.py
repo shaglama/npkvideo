@@ -554,7 +554,7 @@ def main() -> None:
     for part in "decoder", "jumps", "losses":
         print("   ", "; ".join(suite.spread(PARTS[part][0], list(PARTS[part][1]()))))
     for name, work in ONCE.items():
-        print("   ", work() or name.replace("_", " "))
+        print("   ", suite.apart(work) or name.replace("_", " "))
     print(f"    {sum(suite.spread(hostile, list(PARTS['hostile'][1]()))):,} answers of films that are damaged, to orders that make no sense")
     players.program.no_floats()
     print("WP-19 PASS: pictures when they are due, jumps to where they should go, and a film that goes on when its decoder dies")

@@ -294,7 +294,7 @@ def hostile(n: int) -> str:
 
 def main() -> None:
     for part in of_browsers, of_browsers_marks, of_ffmpeg, parts, other_bytes, at_times:
-        print("   ", part())
+        print("   ", suite.apart(part))
     for line in suite.spread(hostile, list(range(suite.count(40))))[:3]:
         print("   ", line)
     print("WP-18 PASS: WebVTT as in browsers, SubRip as in FFmpeg, and the directions of texts")

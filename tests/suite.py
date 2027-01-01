@@ -29,6 +29,8 @@ def enum(name: str, source: str) -> list[str]:
     return re.findall(r"(\w+);", re.sub("//.*", "", body))
 
 
+# numpy needs no threads for what the tests ask of it, and `spread` can't have any
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
 # Films take room, and /tmp may be small
 tempfile.tempdir = str(CACHE / "tmp")
 Path(tempfile.tempdir).mkdir(parents=True, exist_ok=True)
@@ -55,11 +57,19 @@ def library(name: str) -> ctypes.CDLL | None:
 
 
 def spread(work, items: list, jobs: int = 6) -> list:
-    """[work(i) for i in items], in several processes that begin as copies of this one"""
+    """[work(i) for i in items], in several processes that begin as copies of this one. A copy has none of the threads, and would wait for
+    ever for a lock that one of them held, so nothing that starts threads, as FFmpeg does, may have been used here before: see `apart`."""
     global job
     job = work
+    threads = [(Path("/proc/self/task") / t / "comm").read_text().strip() for t in os.listdir("/proc/self/task")]
+    assert len(threads) == 1, f"this process has threads and can't be copied: {threads}"
     with multiprocessing.get_context("fork").Pool(jobs) as pool:
         return pool.map(run_job, items, chunksize=max(1, len(items) // (jobs * 8)))
+
+
+def apart(work, *about):
+    """work(*about) in a process of its own, for what starts threads and comes before a `spread`"""
+    return spread(lambda _: work(*about), [0], 1)[0]
 
 
 def count(n: int) -> int:

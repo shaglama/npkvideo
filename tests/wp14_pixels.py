@@ -396,7 +396,7 @@ PARTS = {"all_colors": (all_colors, lambda: [(m, f) for m in MATRICES for f in (
 
 
 def main() -> None:
-    print("   ", shown())
+    print("   ", suite.apart(shown))
     for name, (part, items) in PARTS.items():
         lines = suite.spread(part, list(items()), 5)
         for line in lines if len(lines) <= 12 else lines[:3]:

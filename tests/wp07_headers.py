@@ -650,8 +650,8 @@ def tables() -> str:
 
 
 def main() -> None:
-    print("   ", tables())
-    print("   ", many_tiles())
+    print("   ", suite.apart(tables))
+    print("   ", suite.apart(many_tiles))
     for name, (part, many) in PARTS.items():
         for line in suite.spread(part, list(range(many()))):
             print("   ", line)
